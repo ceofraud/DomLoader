@@ -1,0 +1,7 @@
+# No `build.target-dir` here: Cargo expands neither `~` nor environment
+# variables in it, so no single path works on macOS, Linux and Windows. The
+# run/deploy scripts build outside the checkout on their own (see
+# tools/build-env.sh); for plain `cargo` commands, set CARGO_TARGET_DIR:
+#
+#   source tools/build-env.sh                     # macOS/Linux, per shell
+#   $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\domloader-build\target"  # Windows

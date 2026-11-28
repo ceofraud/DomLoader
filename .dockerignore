@@ -1,0 +1,7 @@
+# The builder image COPYs only rust-toolchain.toml and tools/apple-cc. Keep
+# this context tiny anyway: both Podman and Docker receive it for every
+# `build` invocation.
+.git
+.DS_Store
+target
+dist

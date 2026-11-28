@@ -1,0 +1,24 @@
+# Build output normally lives outside the checkout (tools/build-env.sh); these
+# appear only when DOMLOADER_BUILD_DIR points here, as in CI.
+/target
+/target*
+/container-target
+/dist
+
+# Claude Code local session state (machine-specific, not for sharing)
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+
+# OS/editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Local env files
+.env
+.env.local
+
+# Crash dumps (e.g. from qemu/rustc)
+*.core

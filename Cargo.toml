@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["crates/app"]
+
+# The app ships under the version in version.json; the build scripts
+# copy it here (see prepare_version in tools/build-env.sh), so edit that
+# file, not this one.
+[workspace.package]
+version = "0.1.0"
+
+# Pins a handful of clippy::pedantic lints so they stay fixed rather than
+# being silently re-earned; the crate opts in via `[lints] workspace = true`.
+# Not the full `clippy::pedantic` group: most of it flags this codebase's own
+# deliberate conventions, and `float_cmp` would flag dozens of test
+# assertions that compare against an exact, deterministic literal (safe).
+[workspace.lints.clippy]
+uninlined_format_args = "warn"
+map_unwrap_or = "warn"
+assigning_clones = "warn"
+
+[profile.release]
+opt-level = 3
+# "thin" rather than "fat": near-identical results here for a fraction of the link time.
+lto = "thin"
+# One codegen unit per crate, so the optimiser sees each crate whole.
+codegen-units = 1
+# No `debug`, so Cargo strips debug info (its `strip = "debuginfo"` default)
+# but keeps the symbol table: a panic's backtrace names each function
+# instead of `<unknown>`. That is also why the
+# deploy scripts don't strip the binary any further. File:line tables
+# (`debug = "line-tables-only"`) would add inlined frames and lines, but
+# grow the Windows exe from ~21 MB to ~82 MB.
+
+[profile.dev]
+# File:line tables only, no full variable debug info: backtraces still name
+# each frame and line, but a one-line change rebuilds and links in ~8 s
+# instead of ~13 s. Set `debug = true` locally to step through in a debugger.
+debug = "line-tables-only"

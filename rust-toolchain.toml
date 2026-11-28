@@ -1,0 +1,7 @@
+[toolchain]
+# Keep local builds and CI on the compiler version that the workspace is
+# continuously checked against. Update this deliberately in its own change so
+# new formatter or lint behaviour never makes an unrelated refactor fail.
+channel = "1.98.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

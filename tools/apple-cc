@@ -1,0 +1,20 @@
+#!/bin/sh
+# clang for an Apple target, installed into the builder image (Containerfile)
+# under one name per use, which picks the arch and whether it links:
+#
+#   arm64-apple-cc / x86_64-apple-cc          C compiler (cc-rs: ring's C and asm)
+#   arm64-apple-linker / x86_64-apple-linker  the linker cargo calls: clang
+#       driving lld's ld64.lld (not named "*-ld": rustc would take that for
+#       a bare ld and pass it raw ld64 flags)
+#
+# SDKROOT is a copy of the host Mac's own SDK, mounted by container_run (see
+# tools/build-env.sh); MACOSX_DEPLOYMENT_TARGET comes from there as well.
+set -e
+: "${SDKROOT:?SDKROOT must point at a macOS SDK (the build scripts set it on a Mac host)}"
+name="$(basename "$0")"
+arch="${name%%-apple-*}"
+set -- -target "$arch-apple-macos${MACOSX_DEPLOYMENT_TARGET:-13.0}" -isysroot "$SDKROOT" "$@"
+case "$name" in
+    *-apple-linker) set -- -fuse-ld=lld --ld-path=/usr/lib/llvm-22/bin/ld64.lld "$@" ;;
+esac
+exec clang-22 "$@"
