@@ -1,5 +1,5 @@
 # Shared build settings for run.ps1 and deploy.ps1; the PowerShell twin of
-# tools/build-env.sh (see there for why builds live outside the checkout).
+# tools/build-env.sh.
 #
 #   $DomLoaderBuildDir\container-target  binaries copied out of the builder
 #   $DomLoaderBuildDir\dist              packaged releases
@@ -10,12 +10,12 @@
 # (and past Defender's real-time scan) made builds several times slower.
 # Copy-BuilderOutput brings the few files the scripts need back out.
 #
-# DOMLOADER_BUILD_DIR defaults to %LOCALAPPDATA%\domloader-build. Dot-source this
+# DOMLOADER_BUILD_DIR defaults to build\ in the checkout. Dot-source this
 # after setting $ProjectRoot.
 
 $DomLoaderBuildDir = $env:DOMLOADER_BUILD_DIR
 if (-not $DomLoaderBuildDir) {
-    $DomLoaderBuildDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'domloader-build'
+    $DomLoaderBuildDir = Join-Path $ProjectRoot 'build'
 }
 $ContainerTargetDir = Join-Path $DomLoaderBuildDir 'container-target'
 $DistRoot = Join-Path $DomLoaderBuildDir 'dist'
@@ -23,10 +23,10 @@ $DistRoot = Join-Path $DomLoaderBuildDir 'dist'
 New-Item -ItemType Directory -Path $ContainerTargetDir -Force | Out-Null
 $DomLoaderBuildDir = (Resolve-Path $DomLoaderBuildDir).Path
 
-# Deletes build output that still ended up in the checkout - a plain `cargo`
-# run on the host, or a sync client's conflict copy of one ("target 2") - so
-# the synced folder stops carrying gigabytes of it. Does nothing when the
-# build dir is itself inside the checkout (CI).
+# With the build dir moved out of the checkout: deletes build output that
+# still ended up in it - a plain `cargo` run on the host, or a sync client's
+# conflict copy of one ("target 2"). Does nothing when the build dir is
+# inside the checkout (the default).
 function Remove-CheckoutBuildDirs {
     $root = (Resolve-Path $ProjectRoot).Path.TrimEnd('\', '/')
     if ("$DomLoaderBuildDir\".StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) { return }

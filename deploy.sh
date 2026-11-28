@@ -3,7 +3,7 @@
 # Build a production-ready macOS or Linux release of DomLoader and package it.
 #
 # Creates <build dir>/dist/DomLoader-<version>-<os>-<arch>/ (and a matching
-# archive), outside the checkout (see tools/build-env.sh):
+# archive), in build/ in the checkout (see tools/build-env.sh):
 #   macOS: DomLoader.app (tools/build-macos-app.sh), ad-hoc signed so Gatekeeper doesn't flag it as damaged on
 #          the machine that built it (redistribution needs a Developer ID
 #          signature + notarization, not attempted here) + README.md

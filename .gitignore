@@ -1,5 +1,6 @@
-# Build output normally lives outside the checkout (tools/build-env.sh); these
-# appear only when DOMLOADER_BUILD_DIR points here, as in CI.
+# Build output (tools/build-env.sh puts it all under build/; a plain `cargo`
+# run without it writes target/)
+/build
 /target
 /target*
 /container-target

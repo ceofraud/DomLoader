@@ -8,7 +8,7 @@
     launches the resulting Windows binary. Pass -Release for the optimised
     build instead of debug. Builds are incremental (cargo's target dir is
     kept in a container volume between runs); pass -Clean to start from an
-    empty target dir. The built exe is copied outside the checkout, under %LOCALAPPDATA%\domloader-build (override with
+    empty target dir. The built exe is copied to build\ in the checkout (override with
     DOMLOADER_BUILD_DIR).
 
 .EXAMPLE

@@ -6,7 +6,7 @@
     Cross-compiles in the Rust builder image declared in Containerfile (the
     same image run.ps1 uses), so neither Rust nor MinGW needs to be installed
     on the host. Creates dist\DomLoader-<version>-windows-x64\ (and a matching
-    .zip) in the build dir outside the checkout (%LOCALAPPDATA%\domloader-build,
+    .zip) in the build dir (build\ in the checkout,
     override with DOMLOADER_BUILD_DIR), containing DomLoader.exe (symbols kept, so
     a panic backtrace names functions),
     the runtime DLLs it actually imports (extracted from the builder image's MinGW cross

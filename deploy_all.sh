@@ -4,7 +4,7 @@
 # platform in one pass: macOS (this host's own arch), Linux arm64, Linux
 # x64, and Windows x64. Creates <build dir>/dist/DomLoader-<version>-<os>-<arch>/
 # (and a matching archive) for each target, overwriting anything already
-# there. The build dir is outside the checkout (see tools/build-env.sh).
+# there. The build dir is build/ in the checkout (see tools/build-env.sh).
 #
 # Every target compiles inside the shared Containerfile image (podman
 # preferred, docker fallback), so no host needs a Rust install. macOS

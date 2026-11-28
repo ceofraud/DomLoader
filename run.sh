@@ -4,7 +4,7 @@
 # (Podman preferred, Docker fallback) and launches it, so the host needs no
 # Rust install. On macOS the binary is cross-compiled against a copy of the
 # host's SDK and wrapped in DomLoader.app (tools/build-macos-app.sh); on Linux
-# it runs as built. Build output goes outside the checkout (see
+# it runs as built. Build output goes to build/ in the checkout (see
 # tools/build-env.sh).
 #
 # Usage:

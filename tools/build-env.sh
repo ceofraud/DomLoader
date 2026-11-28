@@ -1,9 +1,7 @@
 # Shared build settings for run.sh, deploy.sh and deploy_all.sh.
 #
-# Keeps every build artifact out of the checkout, which may live in a synced
-# folder (OneDrive, Dropbox, iCloud): syncing gigabytes of target/ is slow,
-# and a sync client locking files mid-build breaks Cargo. Everything goes
-# under one build directory instead:
+# Every build artifact goes under one build directory, build/ in the
+# checkout by default (git ignores it):
 #
 #   $DOMLOADER_BUILD_DIR/target            plain native cargo (editor, ad-hoc commands)
 #   $DOMLOADER_BUILD_DIR/container-target  cargo inside the builder image (every script build)
@@ -17,12 +15,12 @@
 # different OSes (or a different libc), and sharing one would make each
 # rebuild everything the other built - or run the other's build scripts.
 #
-# DOMLOADER_BUILD_DIR defaults to the OS cache folder; set it to put builds
-# elsewhere (CI sets it to the checkout). A CARGO_TARGET_DIR already in the
-# environment wins over the native default.
+# Set DOMLOADER_BUILD_DIR to put builds elsewhere, e.g. outside a checkout
+# that sits in a synced folder (OneDrive, Dropbox, iCloud). A
+# CARGO_TARGET_DIR already in the environment wins over the native default.
 #
 # Can also be sourced from an interactive shell so plain `cargo` commands
-# (and an editor started from that shell) build outside the checkout:
+# (and an editor started from that shell) use the same build dir:
 #   source tools/build-env.sh
 #
 # Callers set PROJECT_ROOT first; sourced from a shell, it is derived from
@@ -32,12 +30,7 @@ if [ -z "${PROJECT_ROOT:-}" ]; then
     PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 fi
 
-if [ -z "${DOMLOADER_BUILD_DIR:-}" ]; then
-    case "$(uname -s)" in
-        Darwin) DOMLOADER_BUILD_DIR="$HOME/Library/Caches/domloader-build" ;;
-        *) DOMLOADER_BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/domloader-build" ;;
-    esac
-fi
+DOMLOADER_BUILD_DIR="${DOMLOADER_BUILD_DIR:-$PROJECT_ROOT/build}"
 mkdir -p "$DOMLOADER_BUILD_DIR"
 DOMLOADER_BUILD_DIR="$(cd "$DOMLOADER_BUILD_DIR" && pwd)"
 export DOMLOADER_BUILD_DIR
@@ -52,10 +45,10 @@ fi
 CONTAINER_TARGET_DIR="$DOMLOADER_BUILD_DIR/container-target"
 DIST_ROOT="$DOMLOADER_BUILD_DIR/dist"
 
-# Deletes build output that still ended up in the checkout - a plain `cargo`
-# run without this file sourced, or a sync client's conflict copy of one
-# ("target 2") - so the synced folder stops carrying gigabytes of it. Does
-# nothing when the active build dir is itself inside the checkout (CI).
+# With the build dir moved out of the checkout: deletes build output that
+# still ended up in it - a plain `cargo` run without this file sourced, or a
+# sync client's conflict copy of one ("target 2"). Does nothing when the
+# build dir is inside the checkout (the default).
 sweep_checkout_build_dirs() {
     local dir
     case "$DOMLOADER_BUILD_DIR/" in "$PROJECT_ROOT"/*) return 0 ;; esac

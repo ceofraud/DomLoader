@@ -43,8 +43,8 @@ cargo run -p domloader     # with a local Rust toolchain
 ```
 
 The scripts build in the Podman/Docker image from `Containerfile`, so no
-Rust install is needed. Build output goes outside the checkout, to the OS
-cache folder (`domloader-build`), or to `DOMLOADER_BUILD_DIR` if set.
+Rust install is needed. Build output, packages included, goes to `build/`
+(`build/dist/` for the packages), or to `DOMLOADER_BUILD_DIR` if set.
 
 ## Test
 

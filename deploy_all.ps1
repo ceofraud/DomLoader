@@ -13,8 +13,8 @@
     emulation).
 
     Creates dist\DomLoader-<version>-<os>-<arch>\ (and a matching archive)
-    for each target in the build dir outside the checkout
-    (%LOCALAPPDATA%\domloader-build, override with DOMLOADER_BUILD_DIR),
+    for each target in the build dir
+    (build\ in the checkout, override with DOMLOADER_BUILD_DIR),
     overwriting anything already there:
       windows-x64  packaged by deploy.ps1 -SkipBuild (PE check, DLL bundling, .zip)
       linux-*      DomLoader + README.md + LICENSE as .tar.gz, packed inside
