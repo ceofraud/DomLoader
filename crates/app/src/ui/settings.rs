@@ -24,6 +24,17 @@ pub struct Settings {
     /// NickServ accounts, by network.
     pub accounts: BTreeMap<String, Account>,
     pub appearance: Appearance,
+    /// Unpack downloaded archives (.zip, .rar, .7z, .tar, …) beside them.
+    pub extract: bool,
+    /// Delete an archive once it is unpacked without an error.
+    pub delete_archives: bool,
+    /// Unpack the archives that come out of an archive too.
+    pub extract_nested: bool,
+    /// The port passive DCC transfers listen on (and the next 9, for
+    /// several at once); 0 for any free one.
+    pub passive_port: u16,
+    /// Have the router forward that port (UPnP).
+    pub upnp: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +45,11 @@ impl Default for Settings {
             nick: nick::generate(),
             accounts: BTreeMap::new(),
             appearance: Appearance::System,
+            extract: true,
+            delete_archives: false,
+            extract_nested: true,
+            passive_port: 0,
+            upnp: true,
         }
     }
 }
@@ -45,6 +61,10 @@ impl Settings {
             dir: self.download_dir.clone(),
             nick: self.nick.clone(),
             account: self.accounts.get(network).cloned(),
+            passive: crate::dcc::Passive {
+                port: self.passive_port,
+                upnp: self.upnp,
+            },
         }
     }
 }
@@ -90,7 +110,13 @@ impl App {
                         ui.add_space(GAP);
 
                         section(ui, "Downloads");
-                        card(ui, |ui| folder_row(ui, &mut settings.download_dir));
+                        card(ui, |ui| {
+                            folder_row(ui, &mut settings.download_dir);
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            extract_rows(ui, settings);
+                        });
                         ui.add_space(GAP);
 
                         section(ui, "IRC");
@@ -99,8 +125,16 @@ impl App {
                             ui.add_space(6.0);
                             ui.separator();
                             ui.add_space(4.0);
+                            passive_rows(ui, &mut settings.upnp, &mut settings.passive_port);
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
                             accounts(ui, &mut settings.accounts);
                         });
+                        ui.add_space(GAP);
+
+                        section(ui, "About");
+                        card(ui, about);
                     });
                 ui.add_space(16.0);
                 if footer(ui) {
@@ -404,6 +438,121 @@ fn folder_row(ui: &mut egui::Ui, dir: &mut PathBuf) {
     }
 }
 
+/// Whether to unpack downloaded archives, and whether to delete them
+/// afterwards; the second only matters, and can only be changed, while the
+/// first is on.
+fn extract_rows(ui: &mut egui::Ui, settings: &mut Settings) {
+    let Settings {
+        extract,
+        delete_archives: delete,
+        extract_nested: nested,
+        ..
+    } = settings;
+    let available = crate::extract::available();
+    let detail = match crate::extract::version() {
+        Some(version) => RichText::new(format!(
+            "Unpacks .zip, .rar, .7z and .tar downloads with the built-in 7-Zip {version}"
+        ))
+        .small()
+        .weak(),
+        None => RichText::new("Not available in this build")
+            .small()
+            .color(ui.visuals().warn_fg_color),
+    };
+    let hover = "Into the download folder: a single file or folder as it is, \
+                 more under a folder named after the archive. \
+                 Split archives (.part1.rar, .7z.001, …) once all their parts are there.";
+    row(
+        ui,
+        Icon::Archive,
+        "Extract archives",
+        detail,
+        Some(hover),
+        |ui| {
+            ui.add_enabled_ui(available, |ui| {
+                toggle(ui, extract).on_hover_text("Extract archives after downloading");
+            });
+        },
+    );
+    ui.add_space(4.0);
+    let detail = RichText::new("Archives inside archives, up to four layers deep")
+        .small()
+        .weak();
+    let hover = "Each into the folder it lies in, deleted once it came out intact; \
+                 one that won't unpack is kept as it is.";
+    row(
+        ui,
+        Icon::Archive,
+        "Extract nested archives",
+        detail,
+        Some(hover),
+        |ui| {
+            ui.add_enabled_ui(available && *extract, |ui| {
+                toggle(ui, nested)
+                    .on_hover_text("Also extract the archives that come out of an archive");
+            });
+        },
+    );
+    ui.add_space(4.0);
+    let detail = RichText::new("Only once every file came out of it intact")
+        .small()
+        .weak();
+    row(
+        ui,
+        Icon::Trash,
+        "Delete archives afterwards",
+        detail,
+        None,
+        |ui| {
+            ui.add_enabled_ui(available && *extract, |ui| {
+                toggle(ui, delete)
+                    .on_hover_text("Delete each archive (all its parts) once extracted");
+            });
+        },
+    );
+}
+
+/// An on/off switch: a pill in the accent while on, its knob at that end.
+fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let size = egui::vec2(36.0, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, ""));
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+        let v = ui.visuals();
+        let widget = v.widgets.style(&resp);
+        let radius = rect.height() / 2.0;
+        let off_fill = v.widgets.inactive.bg_fill;
+        // on but greyed out: the accent, faded
+        let on_fill = if ui.is_enabled() {
+            v.hyperlink_color
+        } else {
+            v.hyperlink_color.gamma_multiply(0.4)
+        };
+        let fill = off_fill.lerp_to_gamma(on_fill, t);
+        ui.painter().rect(
+            rect,
+            radius,
+            fill,
+            widget.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
+        let knob = if ui.is_enabled() {
+            Color32::WHITE
+        } else {
+            v.weak_text_color()
+        };
+        ui.painter()
+            .circle_filled(egui::pos2(x, rect.center().y), radius - 3.0, knob);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// The nick to connect as, with a dice for a random one, and a warning
 /// in place of the explanation while it can't be used.
 fn nick_row(ui: &mut egui::Ui, nick: &mut String) {
@@ -437,6 +586,81 @@ fn nick_row(ui: &mut egui::Ui, nick: &mut String) {
                 .rect_stroke(edit.rect, 2.0, stroke, egui::StrokeKind::Inside);
         }
     });
+}
+
+/// How bots that send passively (they connect to us) reach this computer:
+/// the router forwarding a port over UPnP, and which port.
+fn passive_rows(ui: &mut egui::Ui, upnp: &mut bool, port: &mut u16) {
+    let hover = "Some bots can't take connections and ask to connect to you instead \
+                 (passive or reverse DCC). That needs a port on this computer the \
+                 internet can reach.";
+    let detail = RichText::new("Lets bots that send passively connect to you")
+        .small()
+        .weak();
+    row(
+        ui,
+        Icon::Download,
+        "Router port forwarding (UPnP)",
+        detail,
+        Some(hover),
+        |ui| {
+            toggle(ui, upnp)
+                .on_hover_text("Ask the router to forward the port while a bot connects");
+        },
+    );
+    ui.add_space(4.0);
+    let detail = if *port == 0 && !*upnp {
+        RichText::new("Set one and forward it on the router, or turn on UPnP")
+            .small()
+            .color(ui.visuals().warn_fg_color)
+    } else if *port == 0 {
+        RichText::new("Any free port, forwarded by the router")
+            .small()
+            .weak()
+    } else if cfg!(target_os = "linux") && *port < 1024 {
+        // below 1024 only root may listen on Linux
+        RichText::new("Linux lets apps listen on 1024 and up only")
+            .small()
+            .color(ui.visuals().warn_fg_color)
+    } else {
+        RichText::new(format!(
+            "{} to {}, for several at once",
+            port,
+            port.saturating_add(9)
+        ))
+        .small()
+        .weak()
+    };
+    row(
+        ui,
+        Icon::Details,
+        "Port for passive transfers",
+        detail,
+        Some("Forward this port (and the 9 after it) to this computer on the router if its UPnP is off. 0: any port, which needs UPnP."),
+        |ui| {
+            ui.add(
+                egui::DragValue::new(port)
+                    .range(0..=65535)
+                    .speed(0.0)
+                    .custom_formatter(|v, _| {
+                        if v == 0.0 {
+                            "Any".into()
+                        } else {
+                            format!("{v}")
+                        }
+                    })
+                    .custom_parser(|text| {
+                        let text = text.trim();
+                        if text.eq_ignore_ascii_case("any") || text.is_empty() {
+                            Some(0.0)
+                        } else {
+                            text.parse().ok()
+                        }
+                    }),
+            )
+            .on_hover_text("Click to type a port");
+        },
+    );
 }
 
 /// The registered nicks, one line each with its network's color and a
@@ -489,6 +713,130 @@ fn accounts(ui: &mut egui::Ui, accounts: &mut BTreeMap<String, Account>) {
     if let Some(network) = forget {
         accounts.remove(&network);
     }
+}
+
+/// Third-party software in the app: its name, what it does here, its
+/// license and its home. Keep in step with "Third-party software" in the
+/// README.
+const CREDITS: &[(&str, &str, &str, &str)] = &[
+    (
+        "egui / eframe",
+        "The window and everything in it",
+        "MIT or Apache-2.0",
+        "https://github.com/emilk/egui",
+    ),
+    (
+        "egui's fonts",
+        "Ubuntu, Hack, Noto Emoji and icon fonts",
+        "UFL-1.0, MIT, OFL-1.1",
+        "https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts",
+    ),
+    (
+        "winit",
+        "Windows and input on each OS",
+        "Apache-2.0",
+        "https://github.com/rust-windowing/winit",
+    ),
+    (
+        "rfd",
+        "The folder picker",
+        "MIT",
+        "https://github.com/PolyMeilex/rfd",
+    ),
+    (
+        "rustls",
+        "TLS for IRC and the searches",
+        "Apache-2.0, ISC or MIT",
+        "https://github.com/rustls/rustls",
+    ),
+    (
+        "ring",
+        "rustls's cryptography",
+        "Apache-2.0 and ISC",
+        "https://github.com/briansmith/ring",
+    ),
+    (
+        "webpki-roots",
+        "Mozilla's CA certificates, as a fallback",
+        "CDLA-Permissive-2.0",
+        "https://github.com/rustls/webpki-roots",
+    ),
+    (
+        "ureq",
+        "HTTP for the search engines",
+        "MIT or Apache-2.0",
+        "https://github.com/algesten/ureq",
+    ),
+    (
+        "serde",
+        "Settings and search results as JSON",
+        "MIT or Apache-2.0",
+        "https://serde.rs",
+    ),
+    (
+        "igd-next",
+        "Router port forwarding (UPnP) for passive DCC",
+        "MIT",
+        "https://github.com/dariusc93/rust-igd",
+    ),
+];
+
+/// DomLoader's own license, then the 7-Zip built in and the main Rust
+/// libraries the app is made of, each with its license and a link.
+fn about(ui: &mut egui::Ui) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new("DomLoader is free software under the").small());
+        ui.hyperlink_to(
+            RichText::new("GPL-3.0-or-later").small(),
+            format!("{REPO_URL}/blob/main/LICENSE"),
+        );
+    });
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Built with")
+            .small()
+            .strong()
+            .color(ui.visuals().weak_text_color()),
+    );
+    let seven = match crate::extract::version() {
+        Some(version) => format!("7-Zip {version}"),
+        None => "7-Zip".to_string(),
+    };
+    credit(
+        ui,
+        &seven,
+        "Unpacks archives, © Igor Pavlov",
+        "LGPL-2.1+ with the unRAR restriction, parts BSD",
+        "https://www.7-zip.org",
+    );
+    for (name, what, license, url) in CREDITS {
+        credit(ui, name, what, license, url);
+    }
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(
+            "The license texts ship beside the app: LICENSE-7zip.txt, with 7-Zip's \
+             source in 7zip-src.tar.xz, and THIRD-PARTY-LICENSES.txt for every Rust \
+             library in it, these and the smaller ones they use.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// One line of the About card, wrapping where the window is narrow: the
+/// name linked to its home, what it does here, and its license.
+fn credit(ui: &mut egui::Ui, name: &str, what: &str, license: &str, url: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.hyperlink_to(RichText::new(name).small().strong(), url);
+        ui.label(RichText::new(what).small());
+        ui.label(RichText::new(format!("· {license}")).small().weak());
+    });
 }
 
 /// The app's motto and a Done button; true when that was clicked.

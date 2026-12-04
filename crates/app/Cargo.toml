@@ -6,6 +6,8 @@ rust-version = "1.98"
 license = "GPL-3.0-or-later"
 description = "DomLoader: search XDCC packs and download them over IRC/DCC"
 repository = "https://github.com/ceofraud/DomLoader"
+# an app, not a library for crates.io
+publish = false
 
 [[bin]]
 name = "DomLoader"
@@ -19,6 +21,9 @@ workspace = true
 # geometry in eframe's own storage file, so there is no config code of our own.
 eframe = { version = "0.37", features = ["persistence"] }
 egui_extras = "0.37"
+# Asks the router to forward a port (UPnP IGD) for passive DCC, where the
+# bot connects to us. Its blocking API, on the receiver's own thread.
+igd-next = "0.18"
 # `xdg-portal` instead of the default GTK3 backend: talks to the desktop
 # portal over D-Bus, so Linux needs no GTK dev packages and works under
 # Flatpak/Snap confinement. Windows/macOS ignore this and use native dialogs.

@@ -47,6 +47,17 @@ impl Write for Stream {
     }
 }
 
+impl Stream {
+    /// The address of the connection on this computer.
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        let tcp = match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => s.get_ref(),
+        };
+        tcp.local_addr().ok().map(|a| a.ip())
+    }
+}
+
 /// Whether a read error only means nothing arrived before the read timeout.
 pub fn is_timeout(e: &io::Error) -> bool {
     matches!(

@@ -1,5 +1,6 @@
-//! The Downloads view: a card per download, the ones under way first and
-//! the finished ones below, under a header that sums them up.
+//! The Downloads view: a card per download, the ones under way (or being
+//! unpacked) first and the finished ones below, under a header that sums
+//! them up.
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +9,7 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
 use super::icons::{button, icon_button, Icon, IconButton};
 use super::results::kind_badge;
 use super::App;
-use crate::engine::{Status, Transfer};
+use crate::engine::{Extraction, Status, Transfer};
 use crate::format::{format_eta, format_size};
 use crate::theme;
 
@@ -18,6 +19,9 @@ enum Action {
     Retry(u64),
     Remove(u64),
     Reveal(PathBuf),
+    /// Unpack the downloaded archive (again).
+    Extract(u64),
+    CancelExtract(u64),
     /// Open the register-a-nick dialog for this network and channel.
     Account(String, String),
     RevealDownloads,
@@ -31,11 +35,9 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                let width = ui.available_width().min(super::PAGE_WIDTH);
-                // centred when the window is wider than the cards
-                let margin = ((ui.available_width() - width) / 2.0).max(0.0);
+                // the full width, growing with the window
+                let width = ui.available_width();
                 ui.horizontal(|ui| {
-                    ui.add_space(margin);
                     ui.vertical(|ui| {
                         ui.set_width(width);
                         ui.add_space(6.0);
@@ -45,10 +47,8 @@ impl App {
                             empty(ui);
                             return;
                         }
-                        let (active, finished): (Vec<&Transfer>, Vec<&Transfer>) = transfers
-                            .iter()
-                            .rev()
-                            .partition(|t| !t.status.is_finished());
+                        let (active, finished): (Vec<&Transfer>, Vec<&Transfer>) =
+                            transfers.iter().rev().partition(|t| t.is_active());
                         for (title, list) in [("In progress", active), ("Finished", finished)] {
                             if list.is_empty() {
                                 continue;
@@ -75,6 +75,12 @@ impl App {
                 Action::Account(network, channel) => self.open_prompt(&network, &channel),
                 Action::Remove(id) => self.engine.remove(id),
                 Action::Reveal(path) => reveal(&path),
+                Action::Extract(id) => self.engine.extract(
+                    id,
+                    self.settings.delete_archives,
+                    self.settings.extract_nested,
+                ),
+                Action::CancelExtract(id) => self.engine.cancel_extract(id),
                 Action::RevealDownloads => open_folder(&self.settings.download_dir),
                 Action::ClearFinished => self.engine.clear_finished(),
             }
@@ -99,7 +105,8 @@ fn header(ui: &mut egui::Ui, transfers: &[Transfer], actions: &mut Vec<Action>) 
                     button(icon, text)
                 }
             };
-            if transfers.iter().any(|t| t.status.is_finished())
+            // what Clear finished removes: not one still being unpacked
+            if transfers.iter().any(|t| !t.is_active())
                 && ui
                     .add(labelled(Icon::Trash, "Clear finished"))
                     .on_hover_text("Remove the finished ones from the list")
@@ -164,11 +171,7 @@ fn section(ui: &mut egui::Ui, title: &str, count: usize) {
 /// One download: the file and its buttons, a progress bar, how it's doing,
 /// and where it comes from.
 fn card(ui: &mut egui::Ui, t: &Transfer, actions: &mut Vec<Action>) {
-    let name = t
-        .path
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .map_or_else(|| t.hit.name.clone(), |n| n.to_string_lossy().into_owned());
+    let name = t.file_name();
     let frame = super::list_frame(ui.visuals()).inner_margin(egui::Margin::symmetric(14, 10));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -244,12 +247,28 @@ fn card_buttons(ui: &mut egui::Ui, t: &Transfer, actions: &mut Vec<Action>) {
         }
     };
     match &t.status {
+        Status::Done if t.extraction.as_ref().is_some_and(Extraction::is_busy) => {
+            let stop = labelled(Icon::Cross, "Cancel");
+            if ui.add(stop).on_hover_text("Stop extracting").clicked() {
+                actions.push(Action::CancelExtract(t.id));
+            }
+        }
         Status::Done => {
             remove(ui, actions);
-            if let Some(path) = &t.path {
+            if let Some(path) = t.shown_path() {
                 let text = "Show in folder";
                 if add(ui, labelled(Icon::Folder, text), text).clicked() {
-                    actions.push(Action::Reveal(path.clone()));
+                    actions.push(Action::Reveal(path.to_path_buf()));
+                }
+            }
+            if t.can_extract() {
+                let hint = "Extract it into the download folder";
+                if ui
+                    .add(labelled(Icon::Archive, "Extract"))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    actions.push(Action::Extract(t.id));
                 }
             }
         }
@@ -282,9 +301,9 @@ fn card_buttons(ui: &mut egui::Ui, t: &Transfer, actions: &mut Vec<Action>) {
 const HEADER_COMPACT_BELOW: f32 = 420.0;
 
 /// The width of a card's button row below which its buttons drop their
-/// words: about what the widest set (Register a nick…, Cancel, Details)
-/// takes with room left for the name.
-const COMPACT_BELOW: f32 = 560.0;
+/// words: about what the widest set (Extract, Show in folder, Remove,
+/// Details) takes with room left for the name.
+const COMPACT_BELOW: f32 = 600.0;
 
 /// The card's line of state: how it's doing, and, when there is something
 /// to say there, its speed and time left or the bot's words.
@@ -331,16 +350,51 @@ fn status_texts(ui: &egui::Ui, t: &Transfer) -> (RichText, Option<RichText>) {
             RichText::new(format!("{channel} only admits registered nicks")).color(v.warn_fg_color),
             None,
         ),
-        Status::Done => (
-            RichText::new(format!("Finished  ·  {}", format_size(t.size)))
-                .color(theme::ok_color(v)),
-            None,
-        ),
+        Status::Done => extraction_texts(v, t),
         Status::Failed(e) => (
             RichText::new(format!("Failed: {e}")).color(v.error_fg_color),
             None,
         ),
         Status::Cancelled => (RichText::new("Cancelled").weak(), None),
+    }
+}
+
+/// A finished download's line of state: finished, and, for an archive,
+/// how unpacking it goes or went.
+fn extraction_texts(v: &egui::Visuals, t: &Transfer) -> (RichText, Option<RichText>) {
+    let ok = theme::ok_color(v);
+    let size = format_size(t.size);
+    let finished = RichText::new(format!("Finished  ·  {size}")).color(ok);
+    let weak = |s: String| Some(RichText::new(s).weak());
+    match &t.extraction {
+        None => (finished, None),
+        Some(Extraction::Queued) => (
+            RichText::new("Downloaded  ·  waiting to extract"),
+            weak(size),
+        ),
+        Some(Extraction::Running(f)) => (
+            RichText::new(format!("Extracting  ·  {:.0}%", f * 100.0)),
+            weak(format!("Downloaded {size}")),
+        ),
+        Some(Extraction::WaitingForParts) => (
+            finished,
+            weak("Extracts once all its parts are here".into()),
+        ),
+        Some(Extraction::Done(dest)) => {
+            let to = dest.file_name().map_or_else(
+                || dest.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            (
+                RichText::new(format!("Finished  ·  {size}  ·  extracted")).color(ok),
+                weak(format!("to {to}")),
+            )
+        }
+        Some(Extraction::Failed(e)) => (
+            finished,
+            Some(RichText::new(format!("Couldn't extract: {e}")).color(v.error_fg_color)),
+        ),
+        Some(Extraction::Cancelled) => (finished, weak("Extraction cancelled".into())),
     }
 }
 
@@ -359,28 +413,20 @@ fn bar(ui: &mut egui::Ui, t: &Transfer) {
     let radius = height / 2.0;
     let painter = ui.painter();
     painter.rect_filled(rect, radius, v.extreme_bg_color);
-    let (fraction, color) = match &t.status {
-        Status::Done => (1.0, theme::ok_color(v)),
-        Status::Failed(_) => (t.fraction(), v.error_fg_color),
-        Status::Cancelled => (t.fraction(), v.weak_text_color()),
-        Status::NeedsAccount(_) => (t.fraction().max(0.02), v.warn_fg_color),
-        Status::Downloading => (t.fraction(), v.hyperlink_color),
+    let (fraction, color) = match (&t.status, &t.extraction) {
+        // unpacking it: filled again, as far as that got
+        (Status::Done, Some(Extraction::Running(f))) => (*f, v.hyperlink_color),
+        (Status::Done, Some(Extraction::Queued)) => {
+            stripe(ui, rect, radius);
+            return;
+        }
+        (Status::Done, _) => (1.0, theme::ok_color(v)),
+        (Status::Failed(_), _) => (t.fraction(), v.error_fg_color),
+        (Status::Cancelled, _) => (t.fraction(), v.weak_text_color()),
+        (Status::NeedsAccount(_), _) => (t.fraction().max(0.02), v.warn_fg_color),
+        (Status::Downloading, _) => (t.fraction(), v.hyperlink_color),
         _ => {
-            // waiting: a third of the bar sliding across every 1.5 s
-            let time = ui.input(|i| i.time);
-            let phase = (time / 1.5).fract() as f32;
-            let span = rect.width() / 3.0;
-            let x = rect.min.x - span + phase * (rect.width() + span);
-            let stripe = egui::Rect::from_min_max(
-                egui::pos2(x.max(rect.min.x), rect.min.y),
-                egui::pos2((x + span).min(rect.max.x), rect.max.y),
-            );
-            painter.rect_filled(stripe, radius, v.hyperlink_color.gamma_multiply(0.7));
-            // about 30 frames a second is smooth for a stripe this slow,
-            // and a wait for a bot's queue can last hours: not every frame
-            // the display could show
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
+            stripe(ui, rect, radius);
             return;
         }
     };
@@ -389,6 +435,25 @@ fn bar(ui: &mut egui::Ui, t: &Transfer) {
         fill.set_width((rect.width() * fraction).max(height));
         painter.rect_filled(fill, radius, color);
     }
+}
+
+/// Waiting: a third of the bar `rect` sliding across every 1.5 s.
+fn stripe(ui: &egui::Ui, rect: egui::Rect, radius: f32) {
+    let time = ui.input(|i| i.time);
+    let phase = (time / 1.5).fract() as f32;
+    let span = rect.width() / 3.0;
+    let x = rect.min.x - span + phase * (rect.width() + span);
+    let stripe = egui::Rect::from_min_max(
+        egui::pos2(x.max(rect.min.x), rect.min.y),
+        egui::pos2((x + span).min(rect.max.x), rect.max.y),
+    );
+    let color = ui.visuals().hyperlink_color.gamma_multiply(0.7);
+    ui.painter().rect_filled(stripe, radius, color);
+    // about 30 frames a second is smooth for a stripe this slow, and a
+    // wait for a bot's queue can last hours: not every frame the display
+    // could show
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 /// The log, behind `details`, a Details button.
@@ -422,6 +487,7 @@ fn log_menu(ui: &mut egui::Ui, t: &Transfer, details: IconButton) {
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Tally {
     downloading: usize,
+    extracting: usize,
     waiting: usize,
     attention: usize,
     done: usize,
@@ -435,6 +501,7 @@ impl Tally {
         let mut parts = Vec::new();
         for (n, what) in [
             (self.downloading, "downloading"),
+            (self.extracting, "extracting"),
             (self.waiting, "waiting"),
             (self.attention, "need a nick"),
             (self.done, "done"),
@@ -452,6 +519,10 @@ impl Tally {
 fn tally(transfers: &[Transfer]) -> Tally {
     let mut n = Tally::default();
     for t in transfers {
+        if t.extraction.as_ref().is_some_and(Extraction::is_busy) {
+            n.extracting += 1;
+            continue;
+        }
         match t.status {
             Status::Downloading => n.downloading += 1,
             Status::NeedsAccount(_) => n.attention += 1,
@@ -600,6 +671,7 @@ mod tests {
             n,
             Tally {
                 downloading: 1,
+                extracting: 0,
                 waiting: 2,
                 attention: 1,
                 done: 1,

@@ -54,10 +54,25 @@ impl Worker {
                         self.receive(i, offer, claim, 0);
                     }
                 }
-                Phase::Receiving(control) if control.finished.load(Ordering::Relaxed) => {
+                Phase::Receiving(control) if control.finished.load(Ordering::Acquire) => {
+                    let control = control.clone();
+                    // a passive transfer the bot never connected for: free
+                    // the slot the bot may still hold for it
+                    if control.unanswered.swap(false, Ordering::Relaxed) {
+                        let (bot, id) = (self.tasks[i].job.bot.clone(), self.tasks[i].job.id);
+                        self.cancel_at_bot(&bot, Some(id));
+                    }
                     match control.take_retry() {
                         Some(why) => self.ask_again(i, now, &why),
                         None => self.tasks[i].phase = Phase::Finished,
+                    }
+                }
+                // a passive transfer's port is open: tell the bot where,
+                // once connected (a message sent now would be lost)
+                Phase::Receiving(control) if self.registered => {
+                    if let Some(reply) = control.take_reply() {
+                        let bot = self.tasks[i].job.bot.clone();
+                        self.send(&format!("PRIVMSG {bot} :\u{1}{reply}\u{1}"));
                     }
                 }
                 _ => {}
@@ -81,6 +96,9 @@ impl Worker {
         };
         self.tasks[i].attempts += 1;
         if self.tasks[i].attempts >= super::MAX_ATTEMPTS {
+            // its receiver has ended: not one `fail` must leave to report
+            // itself, which it won't, having left the retry to us
+            self.tasks[i].phase = Phase::Finished;
             self.fail(i, why);
             return;
         }
@@ -96,8 +114,8 @@ impl Worker {
         if let Some(mut offer) = dcc::parse_send(args) {
             offer.host = host.map(str::to_string);
             self.offer(sender, offer);
-        } else if let Some((port, position)) = dcc::parse_accept(args) {
-            self.accept(sender, port, position);
+        } else if dcc::is_accept(args) {
+            self.accept(sender, args);
         }
     }
 
@@ -126,12 +144,11 @@ impl Worker {
                 offer.port
             ),
         );
-        if offer.port == 0 {
-            self.fail(
-                i,
-                "the bot offered a passive (reverse) DCC transfer, which needs an open port here",
+        if offer.is_passive() {
+            self.sink.log(
+                id,
+                "A passive (reverse) DCC offer: the bot will connect to this computer",
             );
-            return;
         }
         let (claim, resume) = dcc::destination(&self.tasks[i].job.dir, &offer.filename, offer.size);
         self.sink.send(Event::File {
@@ -145,13 +162,14 @@ impl Worker {
                     id,
                     format!("Resuming the partial download at {}", format_size(position)),
                 );
-                let name = if offer.filename.contains(' ') {
-                    format!("\"{}\"", offer.filename)
-                } else {
-                    offer.filename.clone()
-                };
+                // a passive offer's token goes along
+                let token = offer
+                    .token
+                    .as_ref()
+                    .map_or_else(String::new, |t| format!(" {t}"));
                 self.send(&format!(
-                    "PRIVMSG {sender} :\u{1}DCC RESUME {name} {} {position}\u{1}",
+                    "PRIVMSG {sender} :\u{1}DCC RESUME {} {} {position}{token}\u{1}",
+                    offer.quoted_name(),
                     offer.port
                 ));
                 self.tasks[i].phase = Phase::Resuming {
@@ -165,13 +183,38 @@ impl Worker {
         }
     }
 
-    /// A bot's `DCC ACCEPT` of our resume: receive from where it says.
-    fn accept(&mut self, sender: &str, port: u16, position: u64) {
-        let found = self.tasks.iter().position(|t| {
-            t.is_bot(sender)
-                && matches!(&t.phase, Phase::Resuming { offer, .. } if offer.port == port)
-        });
-        if let Some(i) = found {
+    /// A bot's `DCC ACCEPT` (its arguments `args`) of our resume: receive
+    /// from where it says. Read as the answer to each resume to that bot in
+    /// turn, passive or not, since the message alone doesn't tell.
+    fn accept(&mut self, sender: &str, args: &str) {
+        let mut found = None;
+        for (i, t) in self.tasks.iter().enumerate() {
+            let Phase::Resuming { offer, .. } = &t.phase else {
+                continue;
+            };
+            if !t.is_bot(sender) {
+                continue;
+            }
+            let token = offer.token.as_deref().filter(|_| offer.is_passive());
+            let Some(answer) = dcc::parse_accept(args, token) else {
+                continue;
+            };
+            if answer.port != offer.port {
+                continue;
+            }
+            // passive offers all have port 0: the token tells which one it
+            // answers, else the name (a bot that leaves the token out still
+            // means it); the first one, should the name not match either
+            let sure = !offer.is_passive()
+                || answer.token.is_some()
+                || answer.filename.eq_ignore_ascii_case(&offer.filename);
+            if sure {
+                found = Some((i, answer.position));
+                break;
+            }
+            found.get_or_insert((i, answer.position));
+        }
+        if let Some((i, position)) = found {
             if let Phase::Resuming {
                 offer,
                 claim,
@@ -195,18 +238,34 @@ impl Worker {
     }
 
     fn receive(&mut self, i: usize, offer: Offer, claim: Claim, start: u64) {
-        let id = self.tasks[i].job.id;
-        let control = dcc::spawn_receiver(id, offer, claim, start, self.sink.clone());
+        let job = &self.tasks[i].job;
+        let (id, sink) = (job.id, self.sink.clone());
+        let control = if offer.is_passive() {
+            let place = self.whereabouts.clone();
+            dcc::spawn_passive_receiver(id, offer, claim, start, sink, job.passive, place)
+        } else {
+            dcc::spawn_receiver(id, offer, claim, start, sink)
+        };
         self.tasks[i].phase = Phase::Receiving(control);
     }
 
     pub(super) fn bot_reply(&mut self, bot: &str, text: &str) {
         let plain = strip_mirc_codes(text);
-        let Some(i) = self.task_of(bot, Task::needs_irc) else {
+        let Some(i) = self.task_of(bot, Task::hears_bot) else {
             return;
         };
         let id = self.tasks[i].job.id;
         self.sink.log(id, format!("<{bot}> {plain}"));
+        // a passive transfer the bot was told where to connect for: only
+        // a refusal changes anything (it ends it at once, rather than
+        // after a wait for a bot that won't come). Nothing does once the
+        // bot has connected, which it may have since `task_of`
+        if matches!(self.tasks[i].phase, Phase::Receiving(_)) {
+            if self.tasks[i].awaits_bot() && rules::classify_bot_reply(text) == BotReply::Refused {
+                self.fail(i, &format!("{bot}: {plain}"));
+            }
+            return;
+        }
         let requested = matches!(self.tasks[i].phase, Phase::Requested { .. });
         if rules::needs_account(text) {
             let channel = self.tasks[i].job.channel.clone();

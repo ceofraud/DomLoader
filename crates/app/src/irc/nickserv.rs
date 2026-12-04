@@ -30,10 +30,22 @@ impl Worker {
     }
 
     /// Stop the downloads `which` selects until the user registers or
-    /// identifies, and ask them to (once per channel).
+    /// identifies, and ask them to (once per channel). Nothing to ask when
+    /// no download waits: a required channel refusing us once the request
+    /// is out, or the download is done, holds nothing up.
     pub(super) fn ask_for_account(&mut self, channel: &str, which: impl Fn(&Task) -> bool) {
+        // a download `which` selects that waits for the nick, whether it
+        // stops here or already waits for one (for this channel or another:
+        // the same registered nick admits it to both)
+        let mut waiting = false;
         for t in &mut self.tasks {
-            if t.needs_irc() && !matches!(t.phase, Phase::NeedsAccount) && which(t) {
+            if !which(t) {
+                continue;
+            }
+            if matches!(t.phase, Phase::NeedsAccount) {
+                waiting = true;
+            } else if t.needs_irc() {
+                waiting = true;
                 t.phase = Phase::NeedsAccount;
                 self.sink.log(
                     t.job.id,
@@ -43,7 +55,7 @@ impl Worker {
                     .status(t.job.id, Status::NeedsAccount(channel.to_string()));
             }
         }
-        if self.account_asked.insert(channel.to_lowercase()) {
+        if waiting && self.account_asked.insert(channel.to_lowercase()) {
             self.account_update(AccountUpdate::Needed {
                 channel: channel.to_string(),
             });

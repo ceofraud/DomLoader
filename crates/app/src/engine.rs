@@ -4,11 +4,13 @@
 //! the transfer list.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::extract::{self, Archive, Extractor};
 use crate::irc::{self, Account, Cmd, Job};
 use crate::search::{Hit, Source};
 
@@ -39,7 +41,14 @@ impl Sink {
     }
 
     pub fn send(&self, event: Event) {
-        let after = if matches!(event, Event::Progress { .. }) {
+        let after = if matches!(
+            event,
+            Event::Progress { .. }
+                | Event::Extract {
+                    update: Extraction::Running(_),
+                    ..
+                }
+        ) {
             PROGRESS_REPAINT
         } else {
             Duration::ZERO
@@ -85,6 +94,11 @@ pub enum Event {
         id: u64,
         received: u64,
     },
+    /// How unpacking the downloaded archive goes.
+    Extract {
+        id: u64,
+        update: Extraction,
+    },
     /// The worker for `network` has had nothing to do for a while and
     /// will quit once nothing can send it more work.
     WorkerIdle {
@@ -107,6 +121,12 @@ pub enum Event {
     /// app hands it the profile for the next one ([`Engine::fall_back`]).
     /// Raised by the engine itself, never sent.
     Fallback {
+        id: u64,
+    },
+    /// Transfer `id` finished downloading: the app decides whether to
+    /// unpack it ([`Engine::extract`]). Raised by the engine itself, never
+    /// sent.
+    Downloaded {
         id: u64,
     },
 }
@@ -149,6 +169,29 @@ impl Status {
     }
 }
 
+/// Unpacking a downloaded archive, after its download is [`Status::Done`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Extraction {
+    /// In line behind another archive.
+    Queued,
+    /// How far along, from 0 to 1.
+    Running(f32),
+    /// A split archive whose other parts are still downloading, or not
+    /// downloaded yet: it is unpacked once they are.
+    WaitingForParts,
+    /// Unpacked: where to (a folder, or the one file that was in it).
+    Done(PathBuf),
+    Failed(String),
+    Cancelled,
+}
+
+impl Extraction {
+    /// Whether it is under way, or about to be.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Extraction::Queued | Extraction::Running(_))
+    }
+}
+
 /// How much of a transfer's log is kept.
 const LOG_LINES: usize = 500;
 
@@ -172,6 +215,11 @@ pub struct Transfer {
     /// The user asked to cancel it: a failure reported meanwhile ends it
     /// rather than moving on to the next source.
     cancelling: bool,
+    /// Unpacking the file, once downloaded, if it is an archive and that
+    /// was asked for.
+    pub extraction: Option<Extraction>,
+    /// Stops the extraction under way.
+    extract_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Transfer {
@@ -191,6 +239,8 @@ impl Transfer {
             rate_sample: None,
             log: VecDeque::new(),
             cancelling: false,
+            extraction: None,
+            extract_cancel: None,
         }
     }
 
@@ -199,6 +249,58 @@ impl Transfer {
         let mut t = Self::new(0, vec![hit]);
         t.status = status;
         t
+    }
+
+    /// Whether there is still something going on: the download, or
+    /// unpacking it.
+    pub fn is_active(&self) -> bool {
+        !self.status.is_finished() || self.extraction.as_ref().is_some_and(Extraction::is_busy)
+    }
+
+    /// The name of the file it gets: the one it is saved as, once known.
+    pub fn file_name(&self) -> String {
+        self.path.as_ref().and_then(|p| p.file_name()).map_or_else(
+            || self.hit.name.clone(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// What it gets, if that is an archive.
+    pub fn archive(&self) -> Option<Archive> {
+        let name = self.file_name();
+        Archive::parse(&name).or_else(|| {
+            // a later part of a numbered split (`name.002`): told by its
+            // first part beside it
+            let first = extract::numbered_first(&name)?;
+            let dir = self.path.as_ref()?.parent()?;
+            if !dir.join(&first).is_file() {
+                return None;
+            }
+            Archive::parse(&first).filter(|a| a.has_part_in(dir, &name))
+        })
+    }
+
+    /// Whether it is a downloaded archive that can be unpacked (again) now:
+    /// not while a cancelled job of it hasn't ended yet, whose last reports
+    /// would be taken for the new one's.
+    pub fn can_extract(&self) -> bool {
+        self.status == Status::Done
+            && self.path.is_some()
+            && extract::available()
+            && self.extract_cancel.is_none()
+            && !matches!(
+                self.extraction,
+                Some(Extraction::Queued | Extraction::Running(_) | Extraction::Done(_))
+            )
+            && self.archive().is_some()
+    }
+
+    /// What to show in the file manager: what it unpacked to, else the file.
+    pub fn shown_path(&self) -> Option<&Path> {
+        match &self.extraction {
+            Some(Extraction::Done(dest)) => Some(dest),
+            _ => self.path.as_deref(),
+        }
     }
 
     /// Whether it gets `file`: any of its sources, not only the one it is
@@ -279,6 +381,7 @@ pub struct Profile {
     pub dir: PathBuf,
     pub nick: String,
     pub account: Option<Account>,
+    pub passive: crate::dcc::Passive,
 }
 
 pub struct Engine {
@@ -293,8 +396,27 @@ pub struct Engine {
     next_id: u64,
     next_generation: u64,
     pub transfers: Vec<Transfer>,
-    /// Fallbacks [`Engine::apply`] raised beyond the one it returns.
-    fallbacks: Vec<Event>,
+    /// Events [`Engine::apply`] raised beyond the one it returns.
+    raised: Vec<Event>,
+    extractor: Extractor,
+    /// The archive of each transfer whose extraction the worker has yet to
+    /// report the end of: what it unpacked is told to the other parts of
+    /// it even if that transfer was removed meanwhile (after a cancel);
+    /// with the folder it is in.
+    extract_jobs: HashMap<u64, (Archive, PathBuf)>,
+}
+
+/// The app quitting: the extractions under way and in line are cancelled,
+/// and given a moment to stop 7-Zip and clear their hidden folders.
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for t in &self.transfers {
+            if let Some(cancel) = &t.extract_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.extractor.shutdown(Duration::from_secs(5));
+    }
 }
 
 impl Engine {
@@ -308,7 +430,9 @@ impl Engine {
             next_id: 1,
             next_generation: 1,
             transfers: Vec::new(),
-            fallbacks: Vec::new(),
+            raised: Vec::new(),
+            extractor: Extractor::default(),
+            extract_jobs: HashMap::new(),
         }
     }
 
@@ -324,7 +448,7 @@ impl Engine {
             if let Some(event) = self.apply(event) {
                 rest.push(event);
             }
-            rest.append(&mut self.fallbacks);
+            rest.append(&mut self.raised);
         }
         rest
     }
@@ -403,6 +527,7 @@ impl Engine {
             bot: hit.bot.clone(),
             pack: hit.pack,
             dir: profile.dir,
+            passive: profile.passive,
         });
         // a worker that quit since it was last used can't take it: start
         // a new one
@@ -477,13 +602,74 @@ impl Engine {
         tx.is_some_and(|(_, tx)| tx.send(cmd).is_ok())
     }
 
+    /// Unpack transfer `id`'s download, an archive, into its folder;
+    /// `delete` the archive afterwards; with `nested`, the archives that
+    /// come out of it too. Waits instead while other parts of a split
+    /// archive are still downloading or being unpacked.
+    pub fn extract(&mut self, id: u64, delete: bool, nested: bool) {
+        let Some(t) = self.transfers.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if !t.can_extract() {
+            return;
+        }
+        let (Some(path), Some(archive)) = (t.path.clone(), t.archive()) else {
+            return;
+        };
+        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let sibling_busy = self.part_busy(id, &archive, &dir);
+        let first = dir.join(&archive.first);
+        // a split archive whose first part isn't here (yet), though others are
+        let parts_missing =
+            archive.parts.is_some() && !first.is_file() && !archive.files_in(&dir).is_empty();
+        let update = if sibling_busy || parts_missing {
+            Extraction::WaitingForParts
+        } else if !first.is_file() {
+            Extraction::Failed("the file is gone".into())
+        } else {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let job = extract::Job {
+                id,
+                path: first,
+                archive,
+                delete,
+                nested,
+                cancel: cancel.clone(),
+            };
+            self.extract_jobs
+                .insert(id, (job.archive.clone(), dir.clone()));
+            self.extractor.submit(job, &self.sink);
+            if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                t.extract_cancel = Some(cancel);
+            }
+            Extraction::Queued
+        };
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+            t.extraction = Some(update);
+        }
+    }
+
+    /// Stop unpacking transfer `id`'s download; what came out so far goes.
+    pub fn cancel_extract(&mut self, id: u64) {
+        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        // the handle stays until the worker reports the job's end (see
+        // `apply`): no new job is started before then
+        if let Some(cancel) = &t.extract_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if t.extraction.as_ref().is_some_and(Extraction::is_busy) {
+            t.extraction = Some(Extraction::Cancelled);
+        }
+    }
+
     pub fn remove(&mut self, id: u64) {
-        self.transfers
-            .retain(|t| t.id != id || !t.status.is_finished());
+        self.transfers.retain(|t| t.id != id || t.is_active());
     }
 
     pub fn clear_finished(&mut self) {
-        self.transfers.retain(|t| !t.status.is_finished());
+        self.transfers.retain(Transfer::is_active);
     }
 
     /// Whether the app is connected to `network`, or connecting.
@@ -492,10 +678,7 @@ impl Engine {
     }
 
     pub fn active_count(&self) -> usize {
-        self.transfers
-            .iter()
-            .filter(|t| !t.status.is_finished())
-            .count()
+        self.transfers.iter().filter(|t| t.is_active()).count()
     }
 
     fn apply(&mut self, event: Event) -> Option<Event> {
@@ -512,7 +695,11 @@ impl Engine {
                 generation,
             } => {
                 let fallbacks = self.worker_died(network, *generation);
-                self.fallbacks.extend(fallbacks);
+                self.raised.extend(fallbacks);
+                return None;
+            }
+            Event::Extract { id, update } => {
+                self.extract_update(*id, update.clone());
                 return None;
             }
             Event::Status { id, .. }
@@ -535,6 +722,9 @@ impl Engine {
             Event::Status { status, .. } => {
                 if t.set_status(status) {
                     self.job_workers.remove(&id);
+                    if t.status == Status::Done {
+                        return Some(Event::Downloaded { id });
+                    }
                 }
             }
             Event::Log { line, .. } => t.push_log(line),
@@ -546,6 +736,151 @@ impl Engine {
             _ => {}
         }
         None
+    }
+
+    /// What the extraction worker reported for transfer `id`. Its end is
+    /// told to the other parts of the same archive too: unpacked, they are
+    /// as well; failed, those waiting for it won't come out either.
+    fn extract_update(&mut self, id: u64, update: Extraction) {
+        let archive = if update.is_busy() {
+            None
+        } else {
+            // from when the job started: the transfer may be gone since
+            self.extract_jobs.remove(&id).or_else(|| {
+                let t = self.transfers.iter().find(|t| t.id == id)?;
+                let dir = t.path.as_ref()?.parent()?.to_path_buf();
+                Some((t.archive()?, dir))
+            })
+        };
+        // missing parts with none of them still downloading: nothing will
+        // come that this could wait for, so a part is damaged or was never
+        // asked for (once it is downloaded, it unpacks them all)
+        let update = match update {
+            Extraction::WaitingForParts
+                if !archive
+                    .as_ref()
+                    .is_some_and(|(a, dir)| self.part_busy(id, a, dir)) =>
+            {
+                Extraction::Failed("parts of it are missing or damaged".into())
+            }
+            update => update,
+        };
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+            // a cancelled extraction stays cancelled whatever the worker
+            // reported before it saw the cancel
+            let cancelled = t.extraction == Some(Extraction::Cancelled);
+            if cancelled && update.is_busy() {
+                return;
+            }
+            if !update.is_busy() {
+                t.extract_cancel = None;
+            }
+            t.extraction = Some(update.clone());
+        }
+        let Some((archive, dir)) = archive else {
+            return;
+        };
+        // the parts are in its folder: an archive of the same name in
+        // another one wasn't unpacked by this. A numbered part
+        // (`name.002`) is one in the run of numbers there, or one that is
+        // gone, deleted with the rest
+        let files = archive.files_in(&dir);
+        let part = |o: &Transfer| {
+            let Some(path) = o.path.as_deref() else {
+                return false;
+            };
+            let name = o.file_name();
+            path.parent() == Some(dir.as_path())
+                && (archive.has_part(&name)
+                    || (archive.numbered_part(&name).is_some()
+                        && (!path.is_file() || files.iter().any(|f| f == path))))
+        };
+        for o in &mut self.transfers {
+            if o.id == id || !part(o) {
+                continue;
+            }
+            match (&update, &o.extraction) {
+                (
+                    Extraction::Done(dest),
+                    Some(Extraction::WaitingForParts | Extraction::Failed(_)),
+                ) => o.extraction = Some(Extraction::Done(dest.clone())),
+                // one that waited for the cancelled extraction: not anymore
+                (Extraction::Done(dest), Some(Extraction::Cancelled))
+                    if o.extract_cancel.is_none() =>
+                {
+                    o.extraction = Some(Extraction::Done(dest.clone()));
+                }
+                // a later part of a numbered split (`name.002`) downloaded
+                // before its first part, which nothing told it was a part
+                // of then: unpacked with the rest, not to be unpacked again.
+                // Only such a part: another archive of the same name wasn't
+                // unpacked by this
+                (Extraction::Done(dest), None)
+                    if o.status == Status::Done
+                        && matches!(archive.parts, Some(extract::Parts::Numbered { .. }))
+                        && Archive::parse(&o.file_name()).is_none() =>
+                {
+                    o.extraction = Some(Extraction::Done(dest.clone()));
+                }
+                (Extraction::Failed(e), Some(Extraction::WaitingForParts)) => {
+                    o.extraction = Some(Extraction::Failed(e.clone()));
+                }
+                // cancelled: those that waited for it would wait forever,
+                // and can be extracted again like it
+                (Extraction::Cancelled, Some(Extraction::WaitingForParts)) => {
+                    o.extraction = Some(Extraction::Cancelled);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether a part of `archive` other than transfer `id`'s is still
+    /// downloading or being unpacked. A single archive has no other parts:
+    /// another download of the same name (saved as `x (1).zip` once it
+    /// arrives) is another file, which it mustn't wait for. Nor is a part
+    /// of the same name in another folder, whose end wouldn't free it.
+    ///
+    /// A numbered part without an extension before its number (`name.002`)
+    /// is one only in `dir`, `archive`'s folder (or one not offered yet,
+    /// whose folder isn't known), within the run of numbers from `.001`
+    /// there, counting those still coming: `name.264` (raw video, say)
+    /// isn't waited for.
+    fn part_busy(&self, id: u64, archive: &Archive, dir: &Path) -> bool {
+        if archive.parts.is_none() {
+            return false;
+        }
+        // nor does a part (a `.rar` alone may be one) wait for another
+        // download of its own name: another copy, not another part
+        let own = self.transfer(id).map(Transfer::file_name);
+        let in_dir = |o: &Transfer| o.path.as_deref().is_none_or(|p| p.parent() == Some(dir));
+        let mut run = None;
+        self.transfers.iter().any(|o| {
+            if o.id == id || !o.is_active() {
+                return false;
+            }
+            let name = o.file_name();
+            if own
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+            {
+                return false;
+            }
+            (in_dir(o) && archive.has_part(&name))
+                || (in_dir(o)
+                    && archive.numbered_part(&name).is_some_and(|n| {
+                        let run = *run.get_or_insert_with(|| {
+                            let names: Vec<String> = self
+                                .transfers
+                                .iter()
+                                .filter(|o| in_dir(o))
+                                .map(Transfer::file_name)
+                                .collect();
+                            archive.numbered_run(dir, names.iter().map(String::as_str))
+                        });
+                        n <= run
+                    }))
+        })
     }
 
     /// Forget the worker of `network` that died, and fail the transfers it
@@ -727,6 +1062,343 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, [1, 2]);
         assert!(!engine.is_connected("net"));
+    }
+
+    /// A transfer `id` of file `name`, in `status`, saved in `dir`.
+    fn file(id: u64, name: &str, status: Status, dir: &Path) -> Transfer {
+        let mut t = transfer();
+        t.id = id;
+        t.hit.name = name.into();
+        t.path = Some(dir.join(name));
+        t.status = status;
+        t
+    }
+
+    #[test]
+    fn a_finished_download_is_handed_on_to_extract() {
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        engine.transfers.push(transfer());
+        let done = Event::Status {
+            id: 1,
+            status: Status::Done,
+        };
+        assert!(matches!(
+            engine.apply(done),
+            Some(Event::Downloaded { id: 1 })
+        ));
+        // only once
+        let again = Event::Status {
+            id: 1,
+            status: Status::Done,
+        };
+        assert!(engine.apply(again).is_none());
+    }
+
+    // `extract` does nothing in a build without 7-Zip
+    #[cfg(sevenzip)]
+    #[test]
+    fn the_parts_of_a_split_archive_wait_for_each_other() {
+        let dir = std::env::temp_dir().join(format!("domloader-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // the parts downloaded so far; part 1 not (yet), nor other.zip
+        std::fs::write(dir.join("x.part3.rar"), b"3").unwrap();
+        std::fs::write(dir.join("y.rar"), b"y").unwrap();
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        engine.transfers = vec![
+            file(1, "x.part1.rar", Status::Done, &dir),
+            file(2, "x.part2.rar", Status::Downloading, &dir),
+            file(3, "other.zip", Status::Done, &dir),
+            file(4, "x.part3.rar", Status::Done, &dir),
+            file(5, "y.rar", Status::Done, &dir),
+            file(6, "gone.rar", Status::Done, &dir),
+        ];
+        // part 2 still downloading: part 1 waits for it
+        engine.extract(1, false, false);
+        assert_eq!(
+            engine.transfers[0].extraction,
+            Some(Extraction::WaitingForParts)
+        );
+        // a part whose first part isn't there (yet) waits too
+        engine.transfers[1].status = Status::Done;
+        engine.extract(4, false, false);
+        assert_eq!(
+            engine.transfers[3].extraction,
+            Some(Extraction::WaitingForParts)
+        );
+        // a single archive that is gone fails
+        engine.extract(3, false, false);
+        assert_eq!(
+            engine.transfers[2].extraction,
+            Some(Extraction::Failed("the file is gone".into()))
+        );
+        // and so does a lone .rar, which has no parts to wait for
+        engine.extract(6, false, false);
+        assert_eq!(
+            engine.transfers[5].extraction,
+            Some(Extraction::Failed("the file is gone".into()))
+        );
+        // one that is there is started, and remembered until it ends
+        engine.extract(5, false, false);
+        assert_eq!(engine.transfers[4].extraction, Some(Extraction::Queued));
+        assert!(engine.extract_jobs.contains_key(&5));
+        // one part unpacked: so are the parts that waited, not other files
+        engine.transfers[1].extraction = Some(Extraction::Running(0.5));
+        engine.sink.send(Event::Extract {
+            id: 2,
+            update: Extraction::Done(dir.join("x")),
+        });
+        engine.poll();
+        for i in [0, 1, 3] {
+            assert_eq!(
+                engine.transfers[i].extraction,
+                Some(Extraction::Done(dir.join("x")))
+            );
+        }
+        assert!(matches!(
+            engine.transfers[2].extraction,
+            Some(Extraction::Failed(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_parts_with_nothing_to_wait_for_fail() {
+        let dir = Path::new("/downloads");
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        engine.transfers = vec![
+            file(1, "x.part1.rar", Status::Done, dir),
+            file(2, "x.part2.rar", Status::Downloading, dir),
+        ];
+        let missing = |engine: &mut Engine| {
+            engine.transfers[0].extraction = Some(Extraction::Running(0.9));
+            engine.apply(Event::Extract {
+                id: 1,
+                update: Extraction::WaitingForParts,
+            });
+            engine.transfers[0].extraction.clone()
+        };
+        // part 2 still coming: worth waiting for
+        assert_eq!(missing(&mut engine), Some(Extraction::WaitingForParts));
+        // every part there, yet 7-Zip misses one: damaged, not waiting
+        engine.transfers[1].status = Status::Done;
+        assert_eq!(
+            missing(&mut engine),
+            Some(Extraction::Failed(
+                "parts of it are missing or damaged".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_single_archive_waits_for_no_download_of_the_same_name() {
+        let dir = Path::new("/downloads");
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        let mut pending = file(2, "x.zip", Status::Requested, dir);
+        // not offered yet: known by the search result's name only
+        pending.path = None;
+        engine.transfers = vec![file(1, "x.zip", Status::Done, dir), pending];
+        let archive = Archive::parse("x.zip").unwrap();
+        assert!(!engine.part_busy(1, &archive, dir));
+        // a split archive's part does wait for the others
+        engine.transfers[1].hit.name = "y.part2.rar".into();
+        assert!(engine.part_busy(1, &Archive::parse("y.part1.rar").unwrap(), dir));
+        // nor does a `.rar` (maybe the first of `.r00`, …) wait for another
+        // download of its own name
+        engine.transfers[0].path = Some(dir.join("z.rar"));
+        engine.transfers[1].hit.name = "z.rar".into();
+        assert!(!engine.part_busy(1, &Archive::parse("z.rar").unwrap(), dir));
+        // but a later part of a numbered split is waited for
+        engine.transfers[0].path = Some(dir.join("Show.2024.001"));
+        engine.transfers[1].hit.name = "Show.2024.002".into();
+        let numbered = Archive::parse("Show.2024.001").unwrap();
+        assert!(engine.part_busy(1, &numbered, dir));
+        // not a file of that name past the run of numbers (raw video)
+        engine.transfers[1].hit.name = "Show.2024.264".into();
+        assert!(!engine.part_busy(1, &numbered, dir));
+        // nor a part in another folder
+        engine.transfers[1].hit.name = "Show.2024.002".into();
+        engine.transfers[1].path = Some(Path::new("/elsewhere").join("Show.2024.002"));
+        assert!(!engine.part_busy(1, &numbered, dir));
+    }
+
+    #[test]
+    fn the_end_of_a_removed_transfers_extraction_reaches_its_other_parts() {
+        let dir = Path::new("/downloads");
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        let mut part3 = file(3, "x.part3.rar", Status::Done, dir);
+        part3.extraction = Some(Extraction::Running(0.9));
+        part3.extract_cancel = Some(Arc::new(AtomicBool::new(false)));
+        engine.transfers = vec![
+            file(1, "x.part1.rar", Status::Done, dir),
+            file(2, "x.part2.rar", Status::Done, dir),
+            part3,
+        ];
+        engine.transfers[0].extraction = Some(Extraction::WaitingForParts);
+        engine.transfers[1].extraction = Some(Extraction::WaitingForParts);
+        engine
+            .extract_jobs
+            .insert(3, (Archive::parse("x.part3.rar").unwrap(), dir.into()));
+        // cancelled, and removed before the worker saw the cancel
+        engine.cancel_extract(3);
+        engine.remove(3);
+        assert_eq!(engine.transfers.len(), 2);
+        // which was too late: it finished
+        engine.apply(Event::Extract {
+            id: 3,
+            update: Extraction::Done(dir.join("x")),
+        });
+        for t in &engine.transfers {
+            assert_eq!(t.extraction, Some(Extraction::Done(dir.join("x"))));
+        }
+        assert!(engine.extract_jobs.is_empty());
+    }
+
+    #[test]
+    fn a_numbered_part_done_before_its_first_is_unpacked_with_it() {
+        let dir = Path::new("/downloads");
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        // `.002` arrived first: no archive by its name, so never extracted
+        engine.transfers = vec![
+            file(1, "Show.2024.001", Status::Done, dir),
+            file(2, "Show.2024.002", Status::Done, dir),
+            file(3, "Show.2024.003", Status::Downloading, dir),
+        ];
+        engine
+            .extract_jobs
+            .insert(1, (Archive::parse("Show.2024.001").unwrap(), dir.into()));
+        engine.apply(Event::Extract {
+            id: 1,
+            update: Extraction::Done(dir.join("Show.2024")),
+        });
+        // no Extract left on it for a set already unpacked
+        assert_eq!(
+            engine.transfers[1].extraction,
+            Some(Extraction::Done(dir.join("Show.2024")))
+        );
+        // one still downloading isn't done
+        assert_eq!(engine.transfers[2].extraction, None);
+    }
+
+    #[test]
+    fn a_numbered_part_elsewhere_or_past_the_run_is_not_unpacked_with_it() {
+        let dir = std::env::temp_dir().join(format!("domloader-e-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["Show.2024.001", "Show.2024.002", "Show.2024.264"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        engine.transfers = vec![
+            file(1, "Show.2024.001", Status::Done, &dir),
+            file(2, "Show.2024.002", Status::Done, &dir),
+            file(3, "Show.2024.264", Status::Done, &dir),
+            file(4, "Show.2024.002", Status::Done, Path::new("/elsewhere")),
+        ];
+        // raw video beside the parts is no archive to unpack
+        assert!(engine.transfers[1].archive().is_some());
+        assert!(engine.transfers[2].archive().is_none());
+        engine
+            .extract_jobs
+            .insert(1, (Archive::parse("Show.2024.001").unwrap(), dir.clone()));
+        engine.apply(Event::Extract {
+            id: 1,
+            update: Extraction::Done(dir.join("Show.2024")),
+        });
+        assert_eq!(
+            engine.transfers[1].extraction,
+            Some(Extraction::Done(dir.join("Show.2024")))
+        );
+        assert_eq!(engine.transfers[2].extraction, None);
+        assert_eq!(engine.transfers[3].extraction, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_parts_that_waited_are_freed_by_a_cancel() {
+        let dir = Path::new("/downloads");
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        engine.transfers = vec![
+            file(1, "x.part1.rar", Status::Done, dir),
+            file(2, "x.part2.rar", Status::Done, dir),
+            file(3, "y.part1.rar", Status::Done, dir),
+        ];
+        engine.transfers[0].extraction = Some(Extraction::WaitingForParts);
+        engine.transfers[1].extraction = Some(Extraction::Running(0.2));
+        engine.transfers[2].extraction = Some(Extraction::WaitingForParts);
+        engine.apply(Event::Extract {
+            id: 2,
+            update: Extraction::Cancelled,
+        });
+        // not waiting forever for a job that won't come: can be started again
+        assert_eq!(engine.transfers[0].extraction, Some(Extraction::Cancelled));
+        assert!(engine.transfers[0].extract_cancel.is_none());
+        // another archive's part is left alone
+        assert_eq!(
+            engine.transfers[2].extraction,
+            Some(Extraction::WaitingForParts)
+        );
+    }
+
+    #[test]
+    fn the_parts_that_waited_fail_with_the_one_that_failed() {
+        let dir = Path::new("/downloads");
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        engine.transfers = vec![
+            file(1, "x.part1.rar", Status::Done, dir),
+            file(2, "x.part2.rar", Status::Done, dir),
+            file(3, "y.part1.rar", Status::Done, dir),
+        ];
+        engine.transfers[0].extraction = Some(Extraction::WaitingForParts);
+        engine.transfers[1].extraction = Some(Extraction::Running(0.2));
+        engine.transfers[2].extraction = Some(Extraction::WaitingForParts);
+        let damaged = Extraction::Failed("the archive is damaged".into());
+        engine.apply(Event::Extract {
+            id: 2,
+            update: damaged.clone(),
+        });
+        assert_eq!(engine.transfers[0].extraction, Some(damaged.clone()));
+        assert_eq!(engine.transfers[1].extraction, Some(damaged));
+        assert_eq!(
+            engine.transfers[2].extraction,
+            Some(Extraction::WaitingForParts)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_extraction_stays_cancelled_unless_it_finished() {
+        let mut engine = Engine::new(Arc::new(|_| {}));
+        let mut t = transfer();
+        t.status = Status::Done;
+        t.extraction = Some(Extraction::Running(0.3));
+        let cancel = Arc::new(AtomicBool::new(false));
+        t.extract_cancel = Some(cancel.clone());
+        engine.transfers.push(t);
+        assert_eq!(engine.active_count(), 1);
+        // busy: neither removed nor cleared
+        engine.remove(1);
+        engine.clear_finished();
+        assert_eq!(engine.transfers.len(), 1);
+
+        engine.cancel_extract(1);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(engine.transfers[0].extraction, Some(Extraction::Cancelled));
+        assert_eq!(engine.active_count(), 0);
+        let update = |update| Event::Extract { id: 1, update };
+        engine.apply(update(Extraction::Running(0.4)));
+        assert_eq!(engine.transfers[0].extraction, Some(Extraction::Cancelled));
+        // not started again before the worker is done with it
+        assert!(engine.transfers[0].extract_cancel.is_some());
+        // too late to stop: what came out is there, and shown
+        engine.apply(update(Extraction::Done("/x".into())));
+        assert_eq!(
+            engine.transfers[0].extraction,
+            Some(Extraction::Done("/x".into()))
+        );
+        assert_eq!(engine.transfers[0].shown_path(), Some(Path::new("/x")));
+        assert!(engine.transfers[0].extract_cancel.is_none());
+        engine.clear_finished();
+        assert!(engine.transfers.is_empty());
     }
 
     #[test]

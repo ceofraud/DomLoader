@@ -7,7 +7,10 @@
 #   macOS: DomLoader.app (tools/build-macos-app.sh), ad-hoc signed so Gatekeeper doesn't flag it as damaged on
 #          the machine that built it (redistribution needs a Developer ID
 #          signature + notarization, not attempted here) + README.md
-#   Linux: DomLoader binary + README.md
+#   Linux: DomLoader binary + README.md, also as a .deb and an AppImage
+#          (tools/package-linux.sh)
+#   each with LICENSE, LICENSE-7zip.txt, 7zip-src.tar.xz (7-Zip's source)
+#   and THIRD-PARTY-LICENSES.txt
 #
 # Both compile inside the Containerfile builder image (podman preferred,
 # docker fallback), so the host needs neither Rust nor the GUI toolkit's dev
@@ -211,6 +214,15 @@ if [ -f "$README" ]; then
 fi
 # GPL-3.0: the license travels with every binary distribution
 cp "$PROJECT_ROOT/LICENSE" "$DIST_DIR/LICENSE"
+# and 7-Zip's (LGPL + unRAR restriction), which the binary embeds, with
+# its source as the LGPL asks
+cp "$PROJECT_ROOT/vendor/7zip/License.txt" "$DIST_DIR/LICENSE-7zip.txt"
+cp "$PROJECT_ROOT/vendor/7zip/7zip-src.tar.xz" "$DIST_DIR/7zip-src.tar.xz"
+# and the licenses of the Rust crates compiled in (tools/third-party-licenses.sh)
+if command -v cargo-about >/dev/null 2>&1; then
+    "$PROJECT_ROOT/tools/third-party-licenses.sh" --check || true
+fi
+cp "$PROJECT_ROOT/THIRD-PARTY-LICENSES.txt" "$DIST_DIR/THIRD-PARTY-LICENSES.txt"
 
 if [ "$SKIP_ZIP" -eq 0 ]; then
     rm -f "$ZIP_PATH"
@@ -221,6 +233,10 @@ if [ "$SKIP_ZIP" -eq 0 ]; then
         (cd "$DIST_ROOT" && ditto -c -k --sequesterRsrc --keepParent "$APP_NAME" "$ZIP_PATH")
     else
         (cd "$DIST_ROOT" && tar -czf "$ZIP_PATH" "$APP_NAME")
+        # the .deb and the AppImage, made in the container (dpkg-deb, mksquashfs)
+        require_container
+        container_run bash /workspace/tools/package-linux.sh "$ARCH_LABEL" \
+            /build/container-target/release/DomLoader "$VERSION" /build/dist
     fi
 else
     echo

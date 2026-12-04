@@ -22,7 +22,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::dcc::{Claim, Control, Offer};
+use crate::dcc::{Claim, Control, Offer, Passive, Whereabouts};
 use crate::engine::{AccountUpdate, Event, Sink, Status};
 use crate::net::{self, Stream};
 use crate::proto::{parse_ctcp, strip_mirc_codes, IrcMessage};
@@ -58,6 +58,8 @@ pub struct Job {
     pub bot: String,
     pub pack: u32,
     pub dir: PathBuf,
+    /// How a passive DCC offer gets a port the bot can reach.
+    pub passive: Passive,
 }
 
 /// A nick registered with a network's NickServ.
@@ -154,6 +156,17 @@ impl Task {
         !matches!(self.phase, Phase::Finished)
     }
 
+    /// A passive transfer waiting for its bot to connect: the bot may still
+    /// say over IRC that it won't (or be gone).
+    fn awaits_bot(&self) -> bool {
+        matches!(&self.phase, Phase::Receiving(c) if c.listening.load(Ordering::Acquire))
+    }
+
+    /// What its bot says over IRC concerns it: it has no DCC connection yet.
+    fn hears_bot(&self) -> bool {
+        self.needs_irc() || self.awaits_bot()
+    }
+
     fn is_bot(&self, nick: &str) -> bool {
         self.job.bot.eq_ignore_ascii_case(nick)
     }
@@ -195,6 +208,11 @@ struct Worker {
     identify_at: Option<Instant>,
     /// Channels the user was already told need a registered nick.
     account_asked: HashSet<String>,
+    /// Where this computer is reachable, for passive DCC.
+    whereabouts: Whereabouts,
+    /// Bots to send `XDCC CANCEL` once registered again: their passive
+    /// transfers ended while the connection was down.
+    owed_cancels: Vec<String>,
 }
 
 impl Worker {
@@ -231,6 +249,8 @@ impl Worker {
             identify_wait: None,
             identify_at: None,
             account_asked: HashSet::new(),
+            whereabouts: Whereabouts::default(),
+            owed_cancels: Vec::new(),
         }
     }
 
@@ -326,7 +346,18 @@ impl Worker {
                         self.send(&format!("PRIVMSG {bot} :XDCC REMOVE"));
                         self.send(&format!("PRIVMSG {bot} :XDCC CANCEL"));
                     }
-                    Phase::Receiving(control) => control.cancel.store(true, Ordering::Relaxed),
+                    Phase::Receiving(control) => {
+                        // a passive transfer the bot hasn't connected for
+                        // yet: free the slot the bot holds for it
+                        // (or one that just ended so, which the tick would
+                        // have freed but now won't see)
+                        let listening = control.listening.load(Ordering::Acquire)
+                            | control.unanswered.swap(false, Ordering::Relaxed);
+                        control.cancel.store(true, Ordering::Relaxed);
+                        if listening {
+                            self.cancel_at_bot(&bot, Some(id));
+                        }
+                    }
                     _ => {}
                 }
                 self.tasks[i].phase = Phase::Finished;
@@ -373,6 +404,10 @@ impl Worker {
         }
         match result {
             Ok(stream) => {
+                self.whereabouts = Whereabouts {
+                    irc_host: None,
+                    local_ip: stream.local_ip(),
+                };
                 self.stream = Some(stream);
                 self.buf.clear();
                 self.connected_at = Some(Instant::now());
@@ -416,6 +451,13 @@ impl Worker {
         self.next_connect = Instant::now() + Duration::from_secs(5);
         self.connect_failures += 1;
         self.log_all(&format!("Disconnected from {}: {why}", self.network));
+        // a passive transfer whose bot was told where to connect on the
+        // connection now lost is asked for again once back
+        for t in &self.tasks {
+            if let Phase::Receiving(control) = &t.phase {
+                control.irc_dropped();
+            }
+        }
         if self.connect_failures >= MAX_CONNECT_FAILURES {
             self.connect_failures = 0;
             self.fail_waiting(&format!("lost the connection to {}: {why}", self.network));
@@ -464,6 +506,37 @@ impl Worker {
         }
     }
 
+    /// Tell `bot` to drop the send slot it holds for a passive transfer
+    /// that ended before it connected; once registered again if the
+    /// connection is down (it is lost if this worker quits before that,
+    /// and the bot's own timeout frees the slot).
+    fn cancel_at_bot(&mut self, bot: &str, except: Option<u64>) {
+        // `XDCC CANCEL` names no transfer: one the bot is about to start
+        // for another download of ours could go with it. The slot is left
+        // to the bot's own timeout then.
+        let other_pending = self.tasks.iter().any(|t| {
+            Some(t.job.id) != except
+                && t.is_bot(bot)
+                && match &t.phase {
+                    Phase::Requested { .. } | Phase::Resuming { .. } => true,
+                    Phase::Receiving(c) => c.listening.load(Ordering::Relaxed),
+                    _ => false,
+                }
+        });
+        if other_pending {
+            return;
+        }
+        if self.registered && self.stream.is_some() {
+            self.send(&format!("PRIVMSG {bot} :XDCC CANCEL"));
+        } else if !self
+            .owed_cancels
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(bot))
+        {
+            self.owed_cancels.push(bot.to_string());
+        }
+    }
+
     fn is_me(&self, nick: &str) -> bool {
         nick.eq_ignore_ascii_case(&self.nick)
     }
@@ -482,12 +555,29 @@ impl Worker {
                 self.nick = param(0).to_string();
                 self.connect_failures = 0;
                 self.log_all(&format!("Registered as {}", self.nick));
+                // the host the server sees us as: our address, for passive DCC
+                self.send(&format!("USERHOST {}", self.nick));
+                // the requests asked again once back come after these
+                for bot in std::mem::take(&mut self.owed_cancels) {
+                    self.cancel_at_bot(&bot, None);
+                }
                 if self.account.is_some() {
                     self.identify();
                     self.identify_wait = Some(Instant::now() + IDENTIFY_WAIT);
                 }
                 for id in self.waiting_ids() {
                     self.sink.status(id, Status::Joining);
+                }
+            }
+            // USERHOST: `nick=+user@host`, `nick*=…` for an operator
+            "302" => {
+                for reply in param(1).split_whitespace() {
+                    if let Some((nick, rest)) = reply.split_once('=') {
+                        if self.is_me(nick.trim_end_matches('*')) {
+                            let host = rest.rsplit_once('@').map(|(_, h)| h.to_string());
+                            self.whereabouts.irc_host = host;
+                        }
+                    }
                 }
             }
             // end of MOTD, or no MOTD
@@ -549,7 +639,7 @@ impl Worker {
             "401" => {
                 let nick = param(1).to_string();
                 self.fail_tasks(
-                    |t| t.is_bot(&nick) && t.needs_irc(),
+                    |t| t.is_bot(&nick) && t.hears_bot(),
                     &format!("the bot {nick} is not online"),
                 );
             }
@@ -575,7 +665,7 @@ impl Worker {
             self.nickserv(text);
             return;
         }
-        if to_me && self.tasks.iter().any(|t| t.is_bot(sender) && t.needs_irc()) {
+        if to_me && self.tasks.iter().any(|t| t.is_bot(sender) && t.hears_bot()) {
             self.bot_reply(sender, text);
             return;
         }
@@ -676,6 +766,17 @@ impl Worker {
 
     fn fail(&mut self, i: usize, why: &str) {
         let id = self.tasks[i].job.id;
+        // a passive receiver still waiting for the bot stops listening,
+        // keeping what an earlier attempt left for a resume (a cancel
+        // would delete it). One that no longer waits (checked under the
+        // lock the receiver takes as the bot connects) isn't failed: the
+        // bot connected after all, and it receives, or it ended and
+        // reports that itself
+        if let Phase::Receiving(control) = &self.tasks[i].phase {
+            if !control.abandon() {
+                return;
+            }
+        }
         self.tasks[i].phase = Phase::Finished;
         self.sink.log(id, format!("Failed: {why}"));
         self.sink.status(id, Status::Failed(why.to_string()));

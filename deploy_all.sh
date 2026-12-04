@@ -4,7 +4,9 @@
 # platform in one pass: macOS (this host's own arch), Linux arm64, Linux
 # x64, and Windows x64. Creates <build dir>/dist/DomLoader-<version>-<os>-<arch>/
 # (and a matching archive) for each target, overwriting anything already
-# there. The build dir is build/ in the checkout (see tools/build-env.sh).
+# there; each Linux target also gets a .deb and an AppImage
+# (tools/package-linux.sh). The build dir is build/ in the checkout (see
+# tools/build-env.sh).
 #
 # Every target compiles inside the shared Containerfile image (podman
 # preferred, docker fallback), so no host needs a Rust install. macOS
@@ -200,6 +202,9 @@ cargo build -p domloader --release --locked$TARGET_FLAGS
         chmod +x "$dir/DomLoader"
         [ -f "$PROJECT_ROOT/README.md" ] && cp "$PROJECT_ROOT/README.md" "$dir/README.md"
         cp "$PROJECT_ROOT/LICENSE" "$dir/LICENSE"
+        cp "$PROJECT_ROOT/vendor/7zip/License.txt" "$dir/LICENSE-7zip.txt"
+        cp "$PROJECT_ROOT/vendor/7zip/7zip-src.tar.xz" "$dir/7zip-src.tar.xz"
+        cp "$PROJECT_ROOT/THIRD-PARTY-LICENSES.txt" "$dir/THIRD-PARTY-LICENSES.txt"
 
         rm -f "$DIST_ROOT/$app.tar.gz"
         # macOS's tar would add AppleDouble ._ files and its xattrs
@@ -207,6 +212,10 @@ cargo build -p domloader --release --locked$TARGET_FLAGS
         # as junk files next to the app
         (cd "$DIST_ROOT" && COPYFILE_DISABLE=1 tar --no-xattrs -czf "$app.tar.gz" "$app")
         echo "Packaged: $DIST_ROOT/$app.tar.gz"
+
+        # the .deb and the AppImage, made in the container (dpkg-deb, mksquashfs)
+        container_run bash /workspace/tools/package-linux.sh "$arch" \
+            "/build/container-target/$triple/release/DomLoader" "$VERSION" /build/dist
     }
 
     if want linux-arm64; then
@@ -273,6 +282,9 @@ cargo build -p domloader --release --locked$TARGET_FLAGS
 
         [ -f "$PROJECT_ROOT/README.md" ] && cp "$PROJECT_ROOT/README.md" "$DIR/README.md"
         cp "$PROJECT_ROOT/LICENSE" "$DIR/LICENSE"
+        cp "$PROJECT_ROOT/vendor/7zip/License.txt" "$DIR/LICENSE-7zip.txt"
+        cp "$PROJECT_ROOT/vendor/7zip/7zip-src.tar.xz" "$DIR/7zip-src.tar.xz"
+        cp "$PROJECT_ROOT/THIRD-PARTY-LICENSES.txt" "$DIR/THIRD-PARTY-LICENSES.txt"
 
         rm -f "$DIST_ROOT/$APP.zip" "$DIST_ROOT/$APP.tar.gz"
         if command -v zip >/dev/null 2>&1; then

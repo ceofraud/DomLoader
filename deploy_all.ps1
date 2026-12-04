@@ -17,8 +17,9 @@
     (build\ in the checkout, override with DOMLOADER_BUILD_DIR),
     overwriting anything already there:
       windows-x64  packaged by deploy.ps1 -SkipBuild (PE check, DLL bundling, .zip)
-      linux-*      DomLoader + README.md + LICENSE as .tar.gz, packed inside
-                   the container so the binary keeps its executable bit
+      linux-*      DomLoader + README.md + the licenses as .tar.gz, packed inside
+                   the container so the binary keeps its executable bit, and
+                   as a .deb and an AppImage (tools/package-linux.sh)
 
     macOS can't be built here: the builder links Mac binaries against the
     host Mac's own SDK. Run deploy.sh or deploy_all.sh on a Mac for it.
@@ -118,10 +119,14 @@ foreach ($t in @('linux-arm64', 'linux-x64')) {
         "cp /cache/target/$triple/release/DomLoader /build/dist/$app/DomLoader",
         "chmod +x /build/dist/$app/DomLoader",
         "file -b /build/dist/$app/DomLoader | grep -q ELF",
-        "cp /workspace/README.md /workspace/LICENSE /build/dist/$app/",
-        "tar -czf /build/dist/$app.tar.gz -C /build/dist $app"
+        "cp /workspace/README.md /workspace/LICENSE /workspace/THIRD-PARTY-LICENSES.txt /build/dist/$app/",
+        "cp /workspace/vendor/7zip/7zip-src.tar.xz /build/dist/$app/",
+        "cp /workspace/vendor/7zip/License.txt /build/dist/$app/LICENSE-7zip.txt",
+        "tar -czf /build/dist/$app.tar.gz -C /build/dist $app",
+        # the .deb and the AppImage (dpkg-deb, mksquashfs)
+        "bash /workspace/tools/package-linux.sh $($t -replace '^linux-', '') /cache/target/$triple/release/DomLoader $Version /build/dist"
     ) -join '; ')
-    Write-Host "Packaged: $(Join-Path $DistRoot "$app.tar.gz")" -ForegroundColor Green
+    Write-Host "Packaged: $(Join-Path $DistRoot "$app.tar.gz"), .deb and .AppImage" -ForegroundColor Green
     $Built += $t
 }
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DomLoader
+GenericName=XDCC Downloader
+Comment=Search XDCC packs and download them over IRC/DCC
+Exec=domloader
+Icon=domloader
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=xdcc;irc;dcc;download;
+StartupWMClass=domloader

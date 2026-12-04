@@ -1,0 +1,42 @@
+# cargo-about's settings for THIRD-PARTY-LICENSES.txt (see
+# tools/third-party-licenses.sh): the crates compiled into the shipped
+# app, on the targets the deploy scripts build, with their license texts.
+
+# Licenses a crate in the app may be under; a new dependency under any
+# other stops the script until it is looked at (and is compatible with the
+# GPL-3.0-or-later the app ships under) and added here.
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "Zlib",
+    "BSL-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    # weak copyleft, compatible with the GPL (MPL-2.0 section 3.3):
+    # attohttpc, igd-next's HTTP client
+    "MPL-2.0",
+]
+
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc",
+]
+
+# build.rs helpers and test-only crates don't end up in the binary
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# the app itself (publish = false), whose license is LICENSE
+private = { ignore = true }

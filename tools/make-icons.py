@@ -20,6 +20,9 @@ Produces:
                               while the app runs.
   * assets/icon.ico        - multi-size (16..256) ICO for the Windows exe
                               resource (via winresource).
+  * assets/linux/domloader-<size>.png - the tile at the sizes of the
+                              freedesktop icon theme, for the .deb and the
+                              AppImage (tools/package-linux.sh).
 
 Requires Pillow (an offline asset tool, not something CI or the build runs).
 
@@ -160,6 +163,18 @@ def make_ico(drawing: Image.Image, out_path: pathlib.Path) -> None:
     print(f"Wrote {out_path} ({', '.join(f'{s}x{s}' for s in ICO_SIZES)})")
 
 
+LINUX_SIZES = (48, 128, 256, 512)
+
+
+def make_linux_icons(drawing: Image.Image) -> None:
+    out = ASSETS / "linux"
+    out.mkdir(exist_ok=True)
+    for size in LINUX_SIZES:
+        path = out / f"domloader-{size}.png"
+        make_tile(drawing, size).save(path)
+        print(f"Wrote {path} ({size}x{size})")
+
+
 def main() -> None:
     drawing = load_drawing(SOURCE)
 
@@ -172,6 +187,8 @@ def main() -> None:
     print(f"Wrote {ASSETS / 'icon-macos.png'} ({mac.width}x{mac.height})")
 
     make_ico(drawing, ASSETS / "icon.ico")
+
+    make_linux_icons(drawing)
 
 
 if __name__ == "__main__":

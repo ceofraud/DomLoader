@@ -487,19 +487,10 @@ pub(super) fn select_all(
 /// The id of the search box, the same on both screens.
 const SEARCH_BOX: &str = "search_box";
 
-/// The widest the Results and Downloads views get, both centred in a
-/// window wider than that, so their headings and lists line up when
-/// switching between them.
-pub(super) const PAGE_WIDTH: f32 = 1100.0;
-
-/// `add` in a column at most [`PAGE_WIDTH`] wide, centred, the full height.
+/// `add` in a column the full width and height of the window, so the
+/// results table grows with it.
 fn page<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let avail = ui.available_rect_before_wrap();
-    let width = avail.width().min(PAGE_WIDTH);
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(avail.center().x - width / 2.0, avail.top()),
-        egui::vec2(width, avail.height()),
-    );
+    let rect = ui.available_rect_before_wrap();
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -585,6 +576,15 @@ impl eframe::App for App {
                     if let Some(network) = next.map(|h| h.network.clone()) {
                         let profile = self.settings.profile(&network);
                         self.engine.fall_back(id, profile);
+                    }
+                }
+                Event::Downloaded { id } => {
+                    if self.settings.extract && crate::extract::available() {
+                        self.engine.extract(
+                            id,
+                            self.settings.delete_archives,
+                            self.settings.extract_nested,
+                        );
                     }
                 }
                 Event::Search {

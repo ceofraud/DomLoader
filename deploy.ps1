@@ -10,7 +10,7 @@
     override with DOMLOADER_BUILD_DIR), containing DomLoader.exe (symbols kept, so
     a panic backtrace names functions),
     the runtime DLLs it actually imports (extracted from the builder image's MinGW cross
-    toolchain, so the app runs on machines without Rust), README.md and LICENSE.
+    toolchain, so the app runs on machines without Rust), README.md and the licenses.
 
     Pipeline: (-Clean) -> test gate -> cargo build --release --locked (in container) ->
     PE/arch check -> dependency scan -> package -> zip. The exe's import
@@ -227,6 +227,12 @@ $readme = Join-Path $ProjectRoot 'README.md'
 if (Test-Path $readme) { Copy-Item $readme (Join-Path $DistDir 'README.md') }
 # GPL-3.0: the license travels with every binary distribution
 Copy-Item (Join-Path $ProjectRoot 'LICENSE') (Join-Path $DistDir 'LICENSE')
+# and 7-Zip's (LGPL + unRAR restriction), which the exe embeds, with its
+# source as the LGPL asks
+Copy-Item (Join-Path $ProjectRoot 'vendor/7zip/License.txt') (Join-Path $DistDir 'LICENSE-7zip.txt')
+Copy-Item (Join-Path $ProjectRoot 'vendor/7zip/7zip-src.tar.xz') (Join-Path $DistDir '7zip-src.tar.xz')
+# and the licenses of the Rust crates compiled in (tools/third-party-licenses.sh)
+Copy-Item (Join-Path $ProjectRoot 'THIRD-PARTY-LICENSES.txt') (Join-Path $DistDir 'THIRD-PARTY-LICENSES.txt')
 
 if (Test-Path $DllCacheDir) { Remove-Item $DllCacheDir -Recurse -Force }
 

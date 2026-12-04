@@ -8,7 +8,7 @@ use egui_extras::{Column, TableBuilder};
 use super::icons::{button, icon_button, Icon};
 use super::transfers::reveal;
 use super::{error_color, App};
-use crate::engine::{Status, Transfer};
+use crate::engine::{Extraction, Status, Transfer};
 use crate::format::{format_age, unix_now};
 use crate::search::{File, Hit, PackKey, Source};
 use crate::theme;
@@ -544,19 +544,20 @@ fn file_row(
     };
     row.col(|ui| {
         ui.with_layout(cell_layout(true), |ui| match transfer {
-            Some(t) if !t.status.is_finished() => {
+            Some(t) if t.is_active() => {
                 transfer_progress(ui, t, if compact { 56.0 } else { 96.0 }, compact);
             }
             Some(t) if t.status == Status::Done => {
                 let ok = theme::ok_color(ui.visuals());
                 let show = labelled(Icon::Check, "Show").color(ok);
-                if ui
-                    .add(show)
-                    .on_hover_text("Downloaded: show it in its folder")
-                    .clicked()
-                {
-                    if let Some(path) = &t.path {
-                        actions.push(Action::Reveal(path.clone()));
+                let hint = if matches!(t.extraction, Some(Extraction::Done(_))) {
+                    "Downloaded and extracted: show it in its folder"
+                } else {
+                    "Downloaded: show it in its folder"
+                };
+                if ui.add(show).on_hover_text(hint).clicked() {
+                    if let Some(path) = t.shown_path() {
+                        actions.push(Action::Reveal(path.to_path_buf()));
                     }
                 }
             }
@@ -720,25 +721,31 @@ fn latest_transfer<'a>(transfers: &'a [Transfer], hit: &Hit) -> Option<&'a Trans
 
 /// A transfer still under way: how far along, or that it waits. For a
 /// right-to-left layout; `compact`, without words, which show on hover.
+/// After the download, unpacking it the same way.
 fn transfer_progress(ui: &mut egui::Ui, t: &Transfer, width: f32, compact: bool) {
-    let waiting = match &t.status {
-        Status::Downloading => {
-            let f = t.fraction();
-            let percent = format!("{:.0}%", f * 100.0);
-            // in the Downloads cards' color: the default fill is the
-            // selection's, which vanishes into the selected row, and the
-            // row clicked to download is the selected one
-            let mut bar = egui::ProgressBar::new(f)
-                .desired_width(width)
-                .desired_height(16.0)
-                .fill(ui.visuals().hyperlink_color);
-            // a percentage doesn't fit in the narrowest bar: on hover
-            if width >= 48.0 {
-                bar = bar.text(percent.clone());
-            }
-            ui.add(bar).on_hover_text(percent);
-            return;
+    let running = match (&t.status, &t.extraction) {
+        (Status::Done, Some(Extraction::Running(f))) => Some((*f, "Extracting")),
+        (Status::Downloading, _) => Some((t.fraction(), "Downloading")),
+        _ => None,
+    };
+    if let Some((f, what)) = running {
+        let percent = format!("{:.0}%", f * 100.0);
+        // in the Downloads cards' color: the default fill is the
+        // selection's, which vanishes into the selected row, and the
+        // row clicked to download is the selected one
+        let mut bar = egui::ProgressBar::new(f)
+            .desired_width(width)
+            .desired_height(16.0)
+            .fill(ui.visuals().hyperlink_color);
+        // a percentage doesn't fit in the narrowest bar: on hover
+        if width >= 48.0 {
+            bar = bar.text(percent.clone());
         }
+        ui.add(bar).on_hover_text(format!("{what}: {percent}"));
+        return;
+    }
+    let waiting = match &t.status {
+        Status::Done => "Extracting",
         Status::NeedsAccount(_) => {
             let warn = ui.visuals().warn_fg_color;
             if compact {

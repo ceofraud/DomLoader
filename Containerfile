@@ -1,4 +1,6 @@
 # Rust build environment used by run.sh, run.ps1 and deploy_all.sh.
+# squashfs-tools (with dpkg-deb, already in Debian) is for the .deb and
+# AppImage that tools/package-linux.sh makes.
 #
 # Keep the compiler, Cargo registry, and native build dependencies out of the
 # host. The two Cargo cache directories are mounted as named volumes by the
@@ -26,6 +28,7 @@ RUN apt-get update \
         libxcb-xfixes0-dev \
         libxkbcommon-x11-dev \
         mingw-w64 \
+        squashfs-tools \
     && rustup show \
     && rustup target add x86_64-pc-windows-gnu \
     && rm -rf /var/lib/apt/lists/*

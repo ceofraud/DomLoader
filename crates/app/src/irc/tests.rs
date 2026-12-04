@@ -63,6 +63,7 @@ fn a_second_download_from_a_joined_channel_is_requested_too() {
         bot: "Bot".into(),
         pack,
         dir: std::env::temp_dir(),
+        passive: crate::dcc::Passive::default(),
     };
     cmds.send(Cmd::Start(job(1, 7))).unwrap();
     let (sock, _) = listener.accept().unwrap();
@@ -108,6 +109,7 @@ fn an_offer_made_while_waiting_to_ask_again_is_taken() {
         bot: "Bot".into(),
         pack: 7,
         dir: dir.clone(),
+        passive: crate::dcc::Passive::default(),
     }))
     .unwrap();
     let (sock, _) = listener.accept().unwrap();
@@ -160,6 +162,7 @@ fn identifies_to_an_existing_nick_without_taking_it() {
         bot: "Bot".into(),
         pack: 3,
         dir: std::env::temp_dir(),
+        passive: crate::dcc::Passive::default(),
     }))
     .unwrap();
     let (sock, _) = listener.accept().unwrap();
@@ -223,6 +226,7 @@ fn registers_a_nick_when_a_channel_requires_one() {
         bot: "Bot".into(),
         pack: 3,
         dir: std::env::temp_dir(),
+        passive: crate::dcc::Passive::default(),
     }))
     .unwrap();
     let (sock, _) = listener.accept().unwrap();
@@ -326,6 +330,7 @@ fn joins_a_required_channel_before_requesting() {
         bot: "Bot".into(),
         pack: 7,
         dir: std::env::temp_dir(),
+        passive: crate::dcc::Passive::default(),
     }))
     .unwrap();
     let (sock, _) = listener.accept().unwrap();
@@ -389,6 +394,7 @@ fn a_cut_off_transfer_is_asked_for_again_and_resumed() {
         bot: "Bot".into(),
         pack: 7,
         dir: dir.clone(),
+        passive: crate::dcc::Passive::default(),
     }))
     .unwrap();
     let (sock, _) = listener.accept().unwrap();
@@ -467,6 +473,7 @@ fn the_connection_and_channel_are_kept_while_receiving() {
         bot: "Bot".into(),
         pack: 7,
         dir: dir.clone(),
+        passive: crate::dcc::Passive::default(),
     }))
     .unwrap();
     let (sock, _) = listener.accept().unwrap();
@@ -509,4 +516,58 @@ fn the_connection_and_channel_are_kept_while_receiving() {
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), b"0123456789");
     finish(cmds, &[]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "binds port 6667 on localhost; run with --test-threads=1"]
+fn a_required_channel_refusing_us_after_the_request_does_not_ask_for_a_nick() {
+    let listener = TcpListener::bind("127.0.0.1:6667").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cmds = spawn(
+        "127.0.0.1".into(),
+        1,
+        "tester".into(),
+        None,
+        Sink::for_test(tx),
+    );
+    cmds.send(Cmd::Start(Job {
+        id: 1,
+        channel: "#packs".into(),
+        bot: "Bot".into(),
+        pack: 7,
+        dir: std::env::temp_dir(),
+        passive: crate::dcc::Passive::default(),
+    }))
+    .unwrap();
+    let (sock, _) = listener.accept().unwrap();
+    let mut out = sock.try_clone().unwrap();
+    let mut reader = BufReader::new(sock);
+    expect(&mut reader, "USER");
+    out.write_all(b":srv 001 tester :hi\r\n:srv 376 tester :end\r\n")
+        .unwrap();
+    expect(&mut reader, "JOIN #packs");
+    out.write_all(b":tester!u@h JOIN #packs\r\n:srv 353 tester = #packs :tester @Op\r\n")
+        .unwrap();
+    expect(&mut reader, "PRIVMSG Bot :XDCC SEND #7");
+    // the request is out (the bot is sending); then an op's announcement
+    // sends us to a channel that admits only registered nicks
+    out.write_all(b":Op!u@h PRIVMSG #packs :Please join #packs-chat too\r\n")
+        .unwrap();
+    expect(&mut reader, "JOIN #packs-chat");
+    out.write_all(b":srv 477 tester #packs-chat :Cannot join channel (+R)\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    finish(cmds, &[1]);
+    for e in rx.try_iter() {
+        match e {
+            Event::Account { update, .. } => {
+                panic!("asked for a nick nobody waits for: {update:?}")
+            }
+            Event::Status {
+                status: Status::NeedsAccount(c),
+                ..
+            } => panic!("download stopped for {c}"),
+            _ => {}
+        }
+    }
 }

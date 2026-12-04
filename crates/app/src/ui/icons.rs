@@ -30,6 +30,8 @@ pub enum Icon {
     ChevronRight,
     /// The details of something: a page of lines.
     Details,
+    /// An archive to unpack: a box with its lid.
+    Archive,
 }
 
 /// A [`egui::Button`] with `icon` before its text, the icon in the text's
@@ -246,6 +248,11 @@ pub fn paint(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color
             for y in [0.5, 0.64, 0.78] {
                 line(&[(0.32, y), (0.68, y)]);
             }
+        }
+        Icon::Archive => {
+            closed(&[(0.08, 0.16), (0.92, 0.16), (0.92, 0.36), (0.08, 0.36)]);
+            line(&[(0.16, 0.36), (0.16, 0.86), (0.84, 0.86), (0.84, 0.36)]);
+            line(&[(0.38, 0.54), (0.62, 0.54)]);
         }
     }
 }

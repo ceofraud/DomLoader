@@ -1,17 +1,19 @@
 //! DomLoader — search XDCC packs on xdcc.eu, skullxdcc.com and
 //! xdcc.ceofraud.io and download them: it connects to the bot's IRC network, joins its channel (and any
 //! channel that one requires), asks the bot for the pack and receives it
-//! over DCC.
+//! over DCC, and unpacks it if it is an archive.
 
 // Release builds are GUI apps on Windows: no console window alongside.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod dcc;
 mod engine;
+mod extract;
 mod format;
 mod irc;
 mod net;
 mod nick;
+mod portmap;
 mod proto;
 mod rules;
 mod search;
@@ -42,6 +44,10 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([520.0, 360.0])
             .with_title(APP_ID)
+            // Wayland's app id and X11's WM_CLASS: what the desktop
+            // matches to domloader.desktop (assets/linux/) for the icon
+            // and name in the dock and the window switcher
+            .with_app_id("domloader")
             .with_icon(std::sync::Arc::new(icon)),
         ..Default::default()
     };
