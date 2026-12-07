@@ -865,7 +865,7 @@ pub enum Kind {
 
 impl Kind {
     /// In the order the chips show them.
-    const ALL: [Kind; 7] = [
+    pub(crate) const ALL: [Kind; 7] = [
         Kind::Video,
         Kind::Audio,
         Kind::Archive,
@@ -875,7 +875,7 @@ impl Kind {
         Kind::Other,
     ];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Kind::Video => "Video",
             Kind::Audio => "Audio",
@@ -889,7 +889,7 @@ impl Kind {
 }
 
 /// The kind of file `name` is; Other without a plausible extension.
-fn file_kind(name: &str) -> Kind {
+pub(crate) fn file_kind(name: &str) -> Kind {
     kind(name).map_or(Kind::Other, |(_, k)| k)
 }
 
@@ -1073,7 +1073,7 @@ fn header(ui: &mut egui::Ui, label: &str, sorted: Option<bool>) -> bool {
 
 /// Each key worked out once per file rather than for every comparison
 /// (names lowercased, sources summed); stable, so ties keep their order.
-fn sort_files(files: &mut [File], key: SortBy, asc: bool) {
+pub(crate) fn sort_files(files: &mut [File], key: SortBy, asc: bool) {
     use std::cmp::Reverse;
     match (key, asc) {
         (SortBy::Name, true) => files.sort_by_cached_key(|f| f.name().to_lowercase()),

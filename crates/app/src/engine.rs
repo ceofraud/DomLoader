@@ -477,7 +477,13 @@ impl Engine {
     /// touch the new one.
     pub fn retry(&mut self, id: u64, profile: Profile) {
         let new_id = self.take_id();
-        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else {
+        // not while it is under way or being unpacked: replacing it would
+        // drop the handle that cancels its extraction
+        let Some(t) = self
+            .transfers
+            .iter_mut()
+            .find(|t| t.id == id && !t.is_active())
+        else {
             return;
         };
         *t = Transfer::new(new_id, std::mem::take(&mut t.sources));

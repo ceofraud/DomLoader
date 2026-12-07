@@ -1,0 +1,25 @@
+[package]
+name = "domloader-launcher"
+version.workspace = true
+edition = "2021"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+description = "DomLoader.com: starts DomLoader.exe from cmd or PowerShell and waits for it"
+repository = "https://github.com/ceofraud/DomLoader"
+publish = false
+
+# Shipped as DomLoader.com next to DomLoader.exe (the deploy scripts rename
+# it): a shell runs .com before .exe for a bare `DomLoader`, and waits for
+# it, as it doesn't for the GUI-subsystem exe.
+[[bin]]
+name = "domloader-launcher"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[build-dependencies]
+winresource = "0.1"

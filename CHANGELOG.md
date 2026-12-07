@@ -4,6 +4,17 @@
 
 ### Added
 
+- Console mode: `DomLoader --console [words]` searches and downloads
+  from a terminal, with a prompt box, a `/` command menu with
+  completion, a spinner while searching, live progress bars, an
+  arrow-key picker for the results (`/pick`), a history of entered lines
+  and the window's settings. Piped input runs as a script (`/wait` waits
+  for the downloads). Linux without a display, or a window that fails to
+  open, falls back to it from a terminal. `--help` and `--version` too.
+  On Windows, `DomLoader.com` beside `DomLoader.exe` starts it from cmd
+  or PowerShell and makes the shell wait, so the two don't share the
+  keyboard and the exit code comes back; redirected and piped input and
+  output reach the console there too.
 - Passive (reverse) DCC: when a bot asks to connect to you, DomLoader
   opens a port, has the router forward it over UPnP while the bot
   connects, and tells the bot the router's address (or the one the IRC

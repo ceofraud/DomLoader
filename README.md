@@ -33,6 +33,46 @@ Keyboard: ↑ ↓ select, Enter downloads, → / ← show and hide a file's
 sources, Cmd/Ctrl+L search, Cmd/Ctrl+F refine, Cmd/Ctrl+J switch to
 Downloads and back.
 
+## Console mode
+
+`DomLoader --console` (or `-c`) runs the same searches and downloads in
+the terminal instead of the window, in the style of a chat-like CLI: a
+prompt box at the bottom, results and events scrolling above it, a
+spinner while the engines answer and a live progress bar per download.
+
+```text
+DomLoader --console                 # start at the prompt
+DomLoader --console ubuntu 24.04    # and search right away
+```
+
+- Type words and Enter to search; `/get 1 3 5-7` downloads results by
+  number; `/pick` opens the results as a list to move through with ↑ ↓,
+  mark with Space and download with Enter (typing narrows it, → shows a
+  file's sources).
+- `/` opens a menu of the commands (Tab or Enter completes one):
+  `/filter`, `/kind`, `/sort`, `/info`, `/more`, `/downloads` (Ctrl+J),
+  `/cancel`, `/retry`, `/extract`, `/log`, `/open`, `/settings`, `/set`,
+  `/register`/`/identify`/`/confirm` for NickServ, `/help` for all of them.
+- `?` shows the keys; Esc stops a search; ↑ ↓ go through earlier lines
+  (kept between runs); Ctrl+C twice or `/exit` quits, warning first if
+  downloads are running (they resume next time).
+- Settings are the window's own: `/set dir ~/Downloads/xdcc` changes the
+  folder for both.
+- Piped input is read as a script, a line at a time, each search waited
+  for; `/wait` waits for the downloads (or `/wait 30` for 30 s) and the
+  exit code is 1 if a download failed:
+  `printf 'ubuntu 24.04\n/filter desktop\n/get 1\n/wait\n' | DomLoader --console`.
+- On Linux with no display (`DISPLAY`/`WAYLAND_DISPLAY` unset), or when
+  the window can't open, running it from a terminal falls back to the
+  console by itself.
+- On Windows, type `DomLoader --console` in cmd, PowerShell or Windows
+  Terminal: that runs `DomLoader.com`, a small launcher beside
+  `DomLoader.exe` that the shell waits for, so the console has the
+  keyboard to itself and a script's exit code reaches `%ERRORLEVEL%` /
+  `$LASTEXITCODE`. Pipe a script with
+  `type script.txt | DomLoader --console`. Typed as
+  `DomLoader.exe --console`, the console opens in a window of its own.
+
 ## Extracting archives
 
 With *Settings > Downloads > Extract archives* on (the default), a

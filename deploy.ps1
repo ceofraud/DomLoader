@@ -71,6 +71,10 @@ $ZipPath    = Join-Path $DistRoot "$AppName.zip"
 # Cargo builds into a container volume; the exe is copied out to here.
 $ReleaseExeRel = 'x86_64-pc-windows-gnu/release/DomLoader.exe'
 $ReleaseExe = Join-Path $ContainerTargetDir $ReleaseExeRel
+# The console launcher (crates/launcher), shipped as DomLoader.com: cmd and
+# PowerShell run it for a bare `DomLoader`, and wait for it.
+$LauncherExeRel = 'x86_64-pc-windows-gnu/release/domloader-launcher.exe'
+$LauncherExe = Join-Path $ContainerTargetDir $LauncherExeRel
 
 # Releases build incrementally: cargo's fingerprints already rebuild
 # whatever changed, and the package copies only the exe checked below.
@@ -93,9 +97,10 @@ if (-not $SkipTests) {
 }
 
 if (-not $SkipBuild) {
-    Write-Host "`nBuilding release (cargo build -p domloader --release --locked --target x86_64-pc-windows-gnu)..."
-    Invoke-BuilderContainer cargo build -p domloader --release --locked --target x86_64-pc-windows-gnu
+    Write-Host "`nBuilding release (cargo build -p domloader -p domloader-launcher --release --locked --target x86_64-pc-windows-gnu)..."
+    Invoke-BuilderContainer cargo build -p domloader -p domloader-launcher --release --locked --target x86_64-pc-windows-gnu
     Copy-BuilderOutput $ReleaseExeRel
+    Copy-BuilderOutput $LauncherExeRel
     Write-Host "Build finished." -ForegroundColor Green
 } else {
     Write-Host "`nSkipping build (using existing $ReleaseExe)."
@@ -103,6 +108,9 @@ if (-not $SkipBuild) {
 
 if (-not (Test-Path $ReleaseExe)) {
     throw "Built binary not found at $ReleaseExe. Run without -SkipBuild."
+}
+if (-not (Test-Path $LauncherExe)) {
+    throw "Built launcher not found at $LauncherExe. Run without -SkipBuild."
 }
 
 function Get-PeInfo {
@@ -178,7 +186,7 @@ Write-Host "Binary OK: x64 PE, $([math]::Round((Get-Item $ReleaseExe).Length / 1
 
 # DLLs are extracted from the builder image's MinGW cross toolchain (no
 # local Rust/MinGW needed).
-$imports = $pe.Imports
+$imports = @($pe.Imports) + @((Get-PeInfo -Path $LauncherExe).Imports) | Sort-Object -Unique
 $neededDlls = @()
 foreach ($dll in $imports) {
     $isApiSet = $dll -like 'api-ms-*' -or $dll -like 'ext-ms-*'
@@ -216,6 +224,7 @@ New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 
 $DistExe = Join-Path $DistDir 'DomLoader.exe'
 Copy-Item $ReleaseExe $DistExe
+Copy-Item $LauncherExe (Join-Path $DistDir 'DomLoader.com')
 # Deliberately not stripped: Cargo already dropped the debug info, and a
 # panic backtrace needs the symbol table that is left.
 Write-Host "Packaged exe: $([math]::Round((Get-Item $DistExe).Length / 1MB, 1)) MB, symbols kept for panic backtraces." -ForegroundColor DarkGray

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::{Account, ChanState, Phase, Task, Worker};
 use crate::engine::{AccountUpdate, Event, Status};
+use crate::net::Stream;
 use crate::proto::strip_mirc_codes;
 use crate::rules::{self, NickServReply};
 
@@ -133,7 +134,12 @@ impl Worker {
         }
     }
 
-    pub(super) fn identify(&mut self) {
+    /// Send IDENTIFY for the pending account, or else the saved one.
+    /// Whether it was sent: a saved password isn't sent over a connection
+    /// that isn't encrypted, or whose certificate isn't the one seen
+    /// before (see `Stream::password_risk`). The user is asked for it when
+    /// a channel needs it, and choosing to give it then is up to them.
+    pub(super) fn identify(&mut self) -> bool {
         let Some(account) = self
             .pending
             .as_ref()
@@ -141,8 +147,21 @@ impl Worker {
             .or(self.account.as_ref())
             .cloned()
         else {
-            return;
+            return false;
         };
+        let risk = self
+            .stream
+            .as_ref()
+            .map_or(Some("is down"), Stream::password_risk);
+        if let (None, Some(risk)) = (&self.pending, risk) {
+            let why = format!(
+                "Not sending the saved NickServ password: the connection to {} {risk}",
+                self.network
+            );
+            self.log_all(&why);
+            self.account_update(AccountUpdate::Message(why));
+            return false;
+        }
         // on another nick (the account's was taken), name the account:
         // Anope 2 and Atheme both take `IDENTIFY <account> <password>`
         let line = if self.is_me(&account.nick) {
@@ -151,6 +170,7 @@ impl Worker {
             format!("IDENTIFY {} {}", account.nick, account.password)
         };
         self.send(&format!("PRIVMSG NickServ :{line}"));
+        true
     }
 
     /// Send the pending registration (or identification) once we have its
@@ -181,7 +201,7 @@ impl Worker {
             self.send(&format!("PRIVMSG NickServ :{}", line.trim_end()));
             "REGISTER"
         } else {
-            self.identify();
+            let _ = self.identify();
             "IDENTIFY"
         };
         // never the password itself: this ends up on screen

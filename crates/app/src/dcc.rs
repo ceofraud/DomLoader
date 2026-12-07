@@ -192,8 +192,8 @@ impl Drop for Claim {
 
 /// Where an offered file goes in `dir`, and how much of it is already there:
 /// an earlier attempt's `.part` to resume (`Some(len)`), or a fresh name
-/// that nothing is using.
-pub fn destination(dir: &Path, filename: &str, size: u64) -> (Claim, Option<u64>) {
+/// that nothing is using. None when every name it may take is in use.
+pub fn destination(dir: &Path, filename: &str, size: u64) -> Option<(Claim, Option<u64>)> {
     let base = sanitize_filename(filename);
     let mut claimed = CLAIMED
         .lock()
@@ -209,9 +209,10 @@ pub fn destination(dir: &Path, filename: &str, size: u64) -> (Claim, Option<u64>
             Err(_) => None,
         };
         claimed.insert(path.clone());
-        return (Claim(path), resume);
+        return Some((Claim(path), resume));
     }
-    (Claim(dir.join(base)), None)
+    // not a name of another transfer's: its claim would go with ours
+    None
 }
 
 fn numbered(dir: &Path, base: &str, attempt: usize) -> PathBuf {
@@ -1154,14 +1155,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dest = |name: &str| {
-            let (claim, resume) = destination(&dir, name, 10);
+            let (claim, resume) = destination(&dir, name, 10).unwrap();
             (claim.path().to_path_buf(), resume)
         };
         assert_eq!(dest("f.bin"), (dir.join("f.bin"), None));
         std::fs::write(dir.join("f.bin.part"), b"abc").unwrap();
         assert_eq!(dest("f.bin"), (dir.join("f.bin"), Some(3)));
         // a second offer of a file being written gets a name of its own
-        let (busy, _) = destination(&dir, "f.bin", 10);
+        let (busy, _) = destination(&dir, "f.bin", 10).unwrap();
         assert_eq!(dest("f.bin"), (dir.join("f (1).bin"), None));
         drop(busy);
         assert_eq!(dest("f.bin"), (dir.join("f.bin"), Some(3)));
@@ -1244,7 +1245,7 @@ mod tests {
             s.read_exact(&mut ack).unwrap();
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let (claim, _) = destination(&dir, "f.txt", 5);
+        let (claim, _) = destination(&dir, "f.txt", 5).unwrap();
         let path = claim.path().to_path_buf();
         let offer = Offer {
             filename: "f.txt".into(),
@@ -1283,7 +1284,7 @@ mod tests {
             .unwrap()
             .port();
         let (tx, rx) = std::sync::mpsc::channel();
-        let (claim, _) = destination(&dir, "f.txt", 5);
+        let (claim, _) = destination(&dir, "f.txt", 5).unwrap();
         let path = claim.path().to_path_buf();
         let passive = Passive { port, upnp: false };
         // the address the IRC server sees us as
@@ -1326,7 +1327,7 @@ mod tests {
     fn a_passive_transfer_is_asked_for_again_when_irc_drops_while_waiting() {
         let dir = temp_dir("passive-drop");
         let (tx, rx) = std::sync::mpsc::channel();
-        let (claim, _) = destination(&dir, "f.txt", 5);
+        let (claim, _) = destination(&dir, "f.txt", 5).unwrap();
         let passive = Passive {
             port: free_port(),
             upnp: false,
@@ -1355,7 +1356,7 @@ mod tests {
     fn a_passive_transfer_whose_worker_is_gone_stops_without_a_report() {
         let dir = temp_dir("passive-orphaned");
         let (tx, rx) = std::sync::mpsc::channel();
-        let (claim, _) = destination(&dir, "f.txt", 5);
+        let (claim, _) = destination(&dir, "f.txt", 5).unwrap();
         let passive = Passive {
             port: free_port(),
             upnp: false,
@@ -1395,7 +1396,7 @@ mod tests {
     fn a_passive_transfer_without_a_reachable_port_fails_at_once() {
         let dir = temp_dir("passive-none");
         let (tx, rx) = std::sync::mpsc::channel();
-        let (claim, _) = destination(&dir, "f.txt", 5);
+        let (claim, _) = destination(&dir, "f.txt", 5).unwrap();
         // no port set, no UPnP: nothing the bot could reach
         let passive = Passive {
             port: 0,
@@ -1472,7 +1473,7 @@ mod tests {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let sink = Sink::for_test(tx);
-        let (claim, _) = destination(&dir, "f.bin", 10);
+        let (claim, _) = destination(&dir, "f.bin", 10).unwrap();
         let path = claim.path().to_path_buf();
         let offer = Offer {
             filename: "f.bin".into(),
@@ -1489,7 +1490,7 @@ mod tests {
         // what arrived is kept, for the retry to resume
         assert_eq!(std::fs::read(part_path(&path)).unwrap(), b"half");
         // and the destination is free again for that retry
-        let (again, resume) = destination(&dir, "f.bin", 10);
+        let (again, resume) = destination(&dir, "f.bin", 10).unwrap();
         assert_eq!((again.path(), resume), (path.as_path(), Some(4)));
         drop(again);
         assert!(control.take_retry().is_some());
@@ -1508,7 +1509,7 @@ mod tests {
             .port();
         let (tx, rx) = std::sync::mpsc::channel();
         let sink = Sink::for_test(tx);
-        let (claim, _) = destination(&dir, "f.bin", 10);
+        let (claim, _) = destination(&dir, "f.bin", 10).unwrap();
         let offer = Offer {
             filename: "f.bin".into(),
             ip: Ipv4Addr::LOCALHOST,
@@ -1537,7 +1538,7 @@ mod tests {
             .port();
         let (tx, rx) = std::sync::mpsc::channel();
         let sink = Sink::for_test(tx);
-        let (claim, _) = destination(&dir, "f.bin", 10);
+        let (claim, _) = destination(&dir, "f.bin", 10).unwrap();
         let offer = Offer {
             filename: "f.bin".into(),
             ip: Ipv4Addr::LOCALHOST,
@@ -1568,7 +1569,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let (claim, _) = destination(&dir, "f.bin", 1);
+        let (claim, _) = destination(&dir, "f.bin", 1).unwrap();
         let path = claim.path().to_path_buf();
         let offer = Offer {
             filename: "f.bin".into(),
@@ -1607,7 +1608,7 @@ mod tests {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let sink = Sink::for_test(tx);
-        let (claim, _) = destination(&dir, "out.bin", 1);
+        let (claim, _) = destination(&dir, "out.bin", 1).unwrap();
         let path = claim.path().to_path_buf();
         let offer = Offer {
             filename: "out.bin".into(),

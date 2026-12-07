@@ -18,8 +18,12 @@ use crate::search::{self, File, Hit, PackKey, Source};
 use crate::theme::{self, Appearance};
 use account::Prompt;
 use icons::{button, icon_button, Icon};
-use results::{Kind, SortBy};
-use settings::{Settings, SETTINGS_KEY};
+// What the console mode (crate::console) shares with the window: the same
+// settings, kinds of file, sort orders and file-manager calls.
+pub(crate) use account::random_password;
+pub(crate) use results::{file_kind, sort_files, Kind, SortBy};
+pub(crate) use settings::{Settings, SETTINGS_KEY};
+pub(crate) use transfers::{open_folder, reveal};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -30,6 +34,10 @@ enum View {
 pub struct App {
     engine: Engine,
     settings: Settings,
+    /// The settings entry of the settings file as last read or written
+    /// here (empty for none), and these settings then (both RON): what
+    /// tells a change the console saved meanwhile from one made here.
+    settings_seen: (String, String),
     query: String,
     /// The query the results are for; `None` until the first search.
     searched: Option<String>,
@@ -76,9 +84,10 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
-        let mut settings: Settings = cc
-            .storage
-            .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
+        let on_disk = cc.storage.and_then(|s| s.get_string(SETTINGS_KEY));
+        let mut settings: Settings = on_disk
+            .as_deref()
+            .and_then(|s| ron::from_str(s).ok())
             .unwrap_or_default();
         // the settings file may have been edited by hand, or written by an
         // older version: the nick goes into IRC commands as it is
@@ -89,6 +98,10 @@ impl App {
         theme::install(&cc.egui_ctx);
         Self {
             engine: Engine::new(Arc::new(move |after| ctx.request_repaint_after(after))),
+            settings_seen: (
+                on_disk.unwrap_or_default(),
+                ron::ser::to_string(&settings).unwrap_or_default(),
+            ),
             settings,
             query: String::new(),
             searched: None,
@@ -627,7 +640,25 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+        // the console saved settings while this window was open, and
+        // nothing changed here since: take those rather than write over
+        // them (when both changed, the window's win, as before)
+        if let Some(disk) = crate::console::store::saved_settings() {
+            let (disk_seen, mine_seen) = &self.settings_seen;
+            let mine = ron::ser::to_string(&self.settings).unwrap_or_default();
+            if disk != *disk_seen && mine == *mine_seen {
+                if let Ok(mut theirs) = ron::from_str::<Settings>(&disk) {
+                    crate::nick::clean(&mut theirs.nick);
+                    if crate::nick::is_valid(&theirs.nick) {
+                        self.settings = theirs;
+                    }
+                }
+            }
+        }
+        if let Ok(mine) = ron::ser::to_string(&self.settings) {
+            storage.set_string(SETTINGS_KEY, mine.clone());
+            self.settings_seen = (mine.clone(), mine);
+        }
     }
 }
 

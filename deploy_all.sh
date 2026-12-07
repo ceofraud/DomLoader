@@ -176,7 +176,7 @@ cargo test --workspace
     SCRIPT="$SCRIPT
 echo '=== build:$TRIPLES ==='
 rustup target add$TRIPLES
-cargo build -p domloader --release --locked$TARGET_FLAGS
+cargo build -p domloader -p domloader-launcher --release --locked$TARGET_FLAGS
 "
 
     echo
@@ -237,6 +237,11 @@ cargo build -p domloader --release --locked$TARGET_FLAGS
         rm -rf "$DIR"
         mkdir -p "$DIR"
         cp "$EXE" "$DIR/DomLoader.exe"
+        # the console launcher (crates/launcher): cmd and PowerShell run
+        # DomLoader.com for a bare `DomLoader`, and wait for it
+        LAUNCHER="$CONTAINER_TARGET_DIR/x86_64-pc-windows-gnu/release/domloader-launcher.exe"
+        [ -f "$LAUNCHER" ] || { echo "Error: $LAUNCHER not found" >&2; exit 1; }
+        cp "$LAUNCHER" "$DIR/DomLoader.com"
 
         echo
         # Deliberately not stripped: Cargo already dropped the debug info,
@@ -246,8 +251,8 @@ cargo build -p domloader --release --locked$TARGET_FLAGS
         # Never bundle these even though they show up in the import table.
         SYSTEM_DLL_RE='^(KERNEL32|KERNELBASE|USER32|GDI32|GDI32FULL|WIN32U|ADVAPI32|SHELL32|SHLWAPI|SHCORE|OLE32|OLEAUT32|COMBASE|COMCTL32|COMDLG32|RPCRT4|SECHOST|WS2_32|WINMM|IMM32|MSVCRT|MSVCP_WIN|UCRTBASE|NTDLL|SETUPAPI|VERSION|DWMAPI|UXTHEME|CRYPT32|SECUR32|BCRYPT|BCRYPTPRIMITIVES|NCRYPT|OPENGL32|GLU32|GDIPLUS|POWRPROF|USERENV|NETAPI32|IPHLPAPI|WININET|WINHTTP|WTSAPI32|PSAPI|DBGHELP|CFGMGR32|HID|DXGI|D3D9|D3D11|D3D12|DWRITE|UIAUTOMATIONCORE|OLEACC)\.DLL$'
 
-        IMPORTS="$(container_run x86_64-w64-mingw32-objdump -p "/build/dist/$APP/DomLoader.exe" \
-            | grep -oiE 'DLL Name: [^[:space:]]+' || true)"
+        IMPORTS="$(container_run x86_64-w64-mingw32-objdump -p "/build/dist/$APP/DomLoader.exe" "/build/dist/$APP/DomLoader.com" \
+            | grep -oiE 'DLL Name: [^[:space:]]+' | sort -uf || true)"
 
         NEEDED=()
         while IFS= read -r line; do

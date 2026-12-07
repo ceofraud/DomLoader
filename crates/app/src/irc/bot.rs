@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{
-    ChanState, Phase, Task, Worker, DCC_RETRY_DELAY, REQUEST_TIMEOUT, RESUME_WAIT, SETTLE,
+    ChanState, Phase, Task, Worker, BOT_RETURN_WAIT, DCC_RETRY_DELAY, QUEUED_TIMEOUT,
+    REQUEST_TIMEOUT, RESUME_WAIT, SETTLE,
 };
 use crate::dcc::{self, Claim, Offer};
 use crate::engine::{Event, Status};
@@ -43,6 +44,12 @@ impl Worker {
                     let id = self.tasks[i].job.id;
                     self.sink.log(id, "No answer from the bot");
                     self.retry(i, Phase::Ready(now), "the bot did not answer the request");
+                }
+                Phase::Requested { at, queued: true }
+                    if now.duration_since(*at) >= QUEUED_TIMEOUT =>
+                {
+                    let hours = QUEUED_TIMEOUT.as_secs() / 3600;
+                    self.fail(i, &format!("still in the bot's queue after {hours} hours"));
                 }
                 Phase::Resuming { until, .. } if now >= *until => {
                     if let Phase::Resuming { offer, claim, .. } =
@@ -150,7 +157,18 @@ impl Worker {
                 "A passive (reverse) DCC offer: the bot will connect to this computer",
             );
         }
-        let (claim, resume) = dcc::destination(&self.tasks[i].job.dir, &offer.filename, offer.size);
+        let Some((claim, resume)) =
+            dcc::destination(&self.tasks[i].job.dir, &offer.filename, offer.size)
+        else {
+            self.fail(
+                i,
+                &format!(
+                    "no free name left for {} in the download folder",
+                    offer.filename
+                ),
+            );
+            return;
+        };
         self.sink.send(Event::File {
             id,
             path: claim.path().to_path_buf(),
@@ -251,6 +269,19 @@ impl Worker {
 
     pub(super) fn bot_reply(&mut self, bot: &str, text: &str) {
         let plain = strip_mirc_codes(text);
+        let reply = rules::classify_bot_reply(text);
+        // the answer to an `XDCC REMOVE` sent for a cancelled download:
+        // about none of those left
+        if reply == BotReply::Dequeued {
+            if let Some(n) = self
+                .removals
+                .get_mut(&bot.to_lowercase())
+                .filter(|n| **n > 0)
+            {
+                *n -= 1;
+                return;
+            }
+        }
         let Some(i) = self.task_of(bot, Task::hears_bot) else {
             return;
         };
@@ -278,9 +309,15 @@ impl Worker {
             self.retry(i, Phase::Ready(Instant::now() + SETTLE), &plain);
             return;
         }
+        // the bot dropped the request from its queue: ask again
+        if requested && reply == BotReply::Dequeued {
+            self.sink
+                .log(id, "Asking again: the bot took it off its queue");
+            self.retry(i, Phase::Ready(Instant::now() + SETTLE), &plain);
+            return;
+        }
         // queued first: a queue notice may mention a time too, and asking
         // again while queued would only annoy the bot
-        let reply = rules::classify_bot_reply(text);
         if reply == BotReply::Queued {
             self.tasks[i].phase = Phase::Requested {
                 at: Instant::now(),
@@ -297,6 +334,32 @@ impl Worker {
         }
         if reply == BotReply::Refused {
             self.fail(i, &format!("{bot}: {plain}"));
+        }
+    }
+
+    /// Someone quit IRC. If it was a bot that has our requests (queued or
+    /// not), or an offer awaiting a resume, those are gone with it: ask
+    /// again in a while. A bot that is still gone then fails them (the
+    /// server says it isn't online).
+    pub(super) fn bot_quit(&mut self, nick: &str) {
+        self.removals.remove(&nick.to_lowercase());
+        let at = Instant::now() + BOT_RETURN_WAIT;
+        for i in 0..self.tasks.len() {
+            let t = &self.tasks[i];
+            if !t.is_bot(nick)
+                || !matches!(t.phase, Phase::Requested { .. } | Phase::Resuming { .. })
+            {
+                continue;
+            }
+            self.sink.log(
+                t.job.id,
+                format!(
+                    "{nick} left IRC; asking again in {}s",
+                    BOT_RETURN_WAIT.as_secs()
+                ),
+            );
+            self.sink.status(t.job.id, Status::Joining);
+            self.retry(i, Phase::Ready(at), &format!("{nick} left IRC"));
         }
     }
 

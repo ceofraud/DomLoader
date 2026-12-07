@@ -33,6 +33,13 @@ use nickserv::Pending;
 const SETTLE: Duration = Duration::from_secs(5);
 /// How long a bot gets to answer a request (unless it queued it).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a request may wait in a bot's queue before it is given up:
+/// long, as busy bots have long queues, but not forever, in case the bot
+/// lost it without saying so.
+const QUEUED_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+/// After the bot quits while a request waits for it, how long before the
+/// request is made again (a bot that is gone by then fails it at once).
+const BOT_RETURN_WAIT: Duration = Duration::from_secs(60);
 /// How long a bot gets to answer `DCC RESUME` before the file is fetched whole.
 const RESUME_WAIT: Duration = Duration::from_secs(15);
 /// After a transfer is cut off, the bot gets this long to notice before it
@@ -193,6 +200,9 @@ struct Worker {
     ready: bool,
     next_connect: Instant,
     connect_failures: u8,
+    /// The last connection's TLS handshake stalled: the next may fall
+    /// back to plain 6667 (see `net::connect`).
+    tls_stalled: bool,
     /// Keyed by lowercase name.
     channels: HashMap<String, Chan>,
     extra_channels: usize,
@@ -213,6 +223,10 @@ struct Worker {
     /// Bots to send `XDCC CANCEL` once registered again: their passive
     /// transfers ended while the connection was down.
     owed_cancels: Vec<String>,
+    /// Per bot (lowercase): `XDCC REMOVE`s sent for cancelled downloads
+    /// whose "removed from the queue" answer is still to come, and is
+    /// about none of the downloads left.
+    removals: HashMap<String, u32>,
 }
 
 impl Worker {
@@ -239,6 +253,7 @@ impl Worker {
             ready: false,
             next_connect: Instant::now(),
             connect_failures: 0,
+            tls_stalled: false,
             channels: HashMap::new(),
             extra_channels: 0,
             tasks: Vec::new(),
@@ -251,6 +266,7 @@ impl Worker {
             account_asked: HashSet::new(),
             whereabouts: Whereabouts::default(),
             owed_cancels: Vec::new(),
+            removals: HashMap::new(),
         }
     }
 
@@ -338,13 +354,25 @@ impl Worker {
                 let Some(i) = self.tasks.iter().position(|t| t.job.id == id) else {
                     return;
                 };
-                let bot = self.tasks[i].job.bot.clone();
+                let (bot, pack) = (self.tasks[i].job.bot.clone(), self.tasks[i].job.pack);
                 match &self.tasks[i].phase {
                     Phase::Requested { .. } | Phase::Resuming { .. } => {
-                        // drop the request from the bot's queue, or stop
-                        // the transfer it is about to start
-                        self.send(&format!("PRIVMSG {bot} :XDCC REMOVE"));
-                        self.send(&format!("PRIVMSG {bot} :XDCC CANCEL"));
+                        // drop this pack from the bot's queue: a bare
+                        // `XDCC REMOVE` drops all of ours. The bot's answer
+                        // is about this one, not another still queued
+                        let queued =
+                            matches!(self.tasks[i].phase, Phase::Requested { queued: true, .. });
+                        if self.registered && self.stream.is_some() {
+                            self.send(&format!("PRIVMSG {bot} :XDCC REMOVE {pack}"));
+                            // only a request the bot said it queued is
+                            // sure to get a "removed" answer
+                            if queued {
+                                *self.removals.entry(bot.to_lowercase()).or_default() += 1;
+                            }
+                        }
+                        // and stop the transfer it is about to start,
+                        // unless that could be another of ours
+                        self.cancel_at_bot(&bot, Some(id));
                     }
                     Phase::Receiving(control) => {
                         // a passive transfer the bot hasn't connected for
@@ -398,12 +426,14 @@ impl Worker {
             self.sink.status(id, Status::Connecting);
         }
         let mut lines = Vec::new();
-        let result = net::connect(&self.network, &mut |line| lines.push(line));
+        let after_stall = self.tls_stalled;
+        let result = net::connect(&self.network, after_stall, &mut |line| lines.push(line));
         for line in lines {
             self.log_all(&line);
         }
         match result {
             Ok(stream) => {
+                self.tls_stalled = false;
                 self.whereabouts = Whereabouts {
                     irc_host: None,
                     local_ip: stream.local_ip(),
@@ -419,15 +449,20 @@ impl Worker {
             }
             Err(e) => {
                 self.connect_failures += 1;
-                self.log_all(&e);
-                if self.connect_failures >= MAX_CONNECT_FAILURES {
+                self.tls_stalled = e.retry_after.is_some();
+                self.log_all(&e.message);
+                let wait = if self.connect_failures >= MAX_CONNECT_FAILURES {
                     self.connect_failures = 0;
-                    self.fail_waiting(&format!("could not connect to {}: {e}", self.network));
+                    self.fail_waiting(&format!(
+                        "could not connect to {}: {}",
+                        self.network, e.message
+                    ));
                     // downloads still receiving keep it trying, but slowly
-                    self.next_connect = Instant::now() + Duration::from_secs(30);
+                    Duration::from_secs(30)
                 } else {
-                    self.next_connect = Instant::now() + Duration::from_secs(5);
-                }
+                    Duration::from_secs(5)
+                };
+                self.next_connect = Instant::now() + wait.max(e.retry_after.unwrap_or_default());
             }
         }
     }
@@ -448,6 +483,8 @@ impl Worker {
         }
         self.channels.clear();
         self.extra_channels = 0;
+        // answers to removals sent on that connection won't come now
+        self.removals.clear();
         self.next_connect = Instant::now() + Duration::from_secs(5);
         self.connect_failures += 1;
         self.log_all(&format!("Disconnected from {}: {why}", self.network));
@@ -561,8 +598,7 @@ impl Worker {
                 for bot in std::mem::take(&mut self.owed_cancels) {
                     self.cancel_at_bot(&bot, None);
                 }
-                if self.account.is_some() {
-                    self.identify();
+                if self.account.is_some() && self.identify() {
                     self.identify_wait = Some(Instant::now() + IDENTIFY_WAIT);
                 }
                 for id in self.waiting_ids() {
@@ -614,6 +650,7 @@ impl Worker {
                 }
             }
             "KICK" if self.is_me(param(1)) => self.kicked(param(0), sender, param(2)),
+            "QUIT" if !self.is_me(sender) => self.bot_quit(sender),
             // channel forward: #old is redirected to #new
             "470" => {
                 let (old, new) = (param(1).to_string(), param(2).to_string());
@@ -736,7 +773,7 @@ impl Worker {
         self.send_pending(now);
         if self.identify_at.is_some_and(|at| now >= at) {
             self.identify_at = None;
-            self.identify();
+            let _ = self.identify();
         }
         // a saved account is identified to before joining: channels that
         // admit only registered nicks check on join

@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/app"]
+members = ["crates/app", "crates/launcher"]
 
 # The app ships under the version in version.json; the build scripts
 # copy it here (see prepare_version in tools/build-env.sh), so edit that
 # file, not this one.
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 
 # Pins a handful of clippy::pedantic lints so they stay fixed rather than
 # being silently re-earned; the crate opts in via `[lints] workspace = true`.

@@ -573,7 +573,7 @@ pub(super) fn badge(painter: &egui::Painter, at: egui::Pos2, count: usize) {
 
 /// Show a downloaded file in the platform's file manager, selected in its
 /// folder; just the folder if the file has gone since.
-pub(super) fn reveal(path: &Path) {
+pub(crate) fn reveal(path: &Path) {
     if path.is_file() {
         launch(file_manager(path, true));
     } else if let Some(dir) = path.parent() {
@@ -582,7 +582,7 @@ pub(super) fn reveal(path: &Path) {
 }
 
 /// Open `dir` in the platform's file manager, creating it first if need be.
-pub(super) fn open_folder(dir: &Path) {
+pub(crate) fn open_folder(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
     launch(file_manager(dir, false));
 }

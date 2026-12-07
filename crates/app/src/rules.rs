@@ -88,6 +88,8 @@ fn seconds_in(lower: &str) -> Option<u64> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum BotReply {
     Queued,
+    /// The request was taken off the bot's queue.
+    Dequeued,
     /// The pack can't be had; no point asking again.
     Refused,
     Other,
@@ -107,7 +109,23 @@ pub fn classify_bot_reply(text: &str) -> BotReply {
         "maximum",
         "closed",
     ];
-    if lower.contains("queue") && !lower.contains("full") {
+    // iroffer's queue notice tells how to "Remove yourself": "removed"
+    // only appears once it has been done
+    let queue = lower.contains("queue");
+    // a notice that adds us to a queue may still say the slots are full
+    // ("All Slots Full, Added you to the main queue …"); one that only
+    // says the queue is full doesn't add us
+    let added = [
+        "added you to",
+        "in position",
+        "you are queued",
+        "queued for",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    if queue && lower.contains("removed") {
+        BotReply::Dequeued
+    } else if queue && (added || !lower.contains("full")) {
         BotReply::Queued
     } else if refused.iter().any(|r| lower.contains(r)) {
         BotReply::Refused
@@ -339,5 +357,24 @@ mod tests {
             BotReply::Other
         );
         assert_eq!(classify_bot_reply("Sending you pack #5"), BotReply::Other);
+    }
+
+    #[test]
+    fn classifies_iroffer_queue_notices() {
+        assert_eq!(
+            classify_bot_reply(
+                "** All Slots Full, Added you to the main queue for pack 5 (\"x.rar\") in position 2. \
+                 To Remove yourself at a later time type \"/MSG Bot XDCC REMOVE 5\"."
+            ),
+            BotReply::Queued
+        );
+        assert_eq!(
+            classify_bot_reply("Removed you from the queue for \"x.rar\", you waited 3 minutes."),
+            BotReply::Dequeued
+        );
+        assert_eq!(
+            classify_bot_reply("** All Slots Full, Main queue of size 20 is Full, Try Again Later"),
+            BotReply::Other
+        );
     }
 }

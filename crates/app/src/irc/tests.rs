@@ -88,6 +88,54 @@ fn a_second_download_from_a_joined_channel_is_requested_too() {
 
 #[test]
 #[ignore = "binds port 6667 on localhost; run with --test-threads=1"]
+fn cancelling_one_request_leaves_the_others_at_the_bot() {
+    let listener = TcpListener::bind("127.0.0.1:6667").unwrap();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let cmds = spawn(
+        "127.0.0.1".into(),
+        1,
+        "tester".into(),
+        None,
+        Sink::for_test(tx),
+    );
+    let job = |id, pack| Job {
+        id,
+        channel: "#packs".into(),
+        bot: "Bot".into(),
+        pack,
+        dir: std::env::temp_dir(),
+        passive: crate::dcc::Passive::default(),
+    };
+    cmds.send(Cmd::Start(job(1, 7))).unwrap();
+    cmds.send(Cmd::Start(job(2, 8))).unwrap();
+    let (sock, _) = listener.accept().unwrap();
+    let mut out = sock.try_clone().unwrap();
+    let mut reader = BufReader::new(sock);
+    expect(&mut reader, "USER");
+    out.write_all(b":srv 001 tester :hi\r\n:srv 376 tester :end\r\n")
+        .unwrap();
+    expect(&mut reader, "JOIN #packs");
+    out.write_all(b":tester!u@h JOIN #packs\r\n").unwrap();
+    expect(&mut reader, "PRIVMSG Bot :XDCC SEND #7");
+    expect(&mut reader, "PRIVMSG Bot :XDCC SEND #8");
+    // the first goes, by its number; no XDCC CANCEL while #8 waits
+    cmds.send(Cmd::Cancel(1)).unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "PRIVMSG Bot :XDCC REMOVE 7");
+    // the last one goes with an XDCC CANCEL too
+    cmds.send(Cmd::Cancel(2)).unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "PRIVMSG Bot :XDCC REMOVE 8");
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "PRIVMSG Bot :XDCC CANCEL");
+    finish(cmds, &[]);
+}
+
+#[test]
+#[ignore = "binds port 6667 on localhost; run with --test-threads=1"]
 fn an_offer_made_while_waiting_to_ask_again_is_taken() {
     use std::io::Read as _;
     let dcc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
